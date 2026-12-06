@@ -136,6 +136,27 @@ if (scrollbarCss && !/--scrollbar-size\s*:\s*(?:4|5|6|7|8)px/.test(scrollbarCss)
   warnings.push("scrollbar.css 的 --scrollbar-size 不是 4-8px 的细滚动条");
 }
 
+// 8) 隐藏窗口不得预创建：WebView2 会继续合成隐藏窗口，空闲 GPU 直接起飞。
+//    菜园子改为首次打开时用 WebviewWindowBuilder 懒创建，关闭时 destroy。
+const tauriConfPath = join(ROOT, "src-tauri", "tauri.conf.json");
+const windowRsPath = join(ROOT, "src-tauri", "src", "commands", "window.rs");
+const tauriConf = JSON.parse(readFileSync(tauriConfPath, "utf8"));
+for (const win of tauriConf?.app?.windows ?? []) {
+  if (win.label === "garden") {
+    errors.push("tauri.conf.json 不应预创建 garden 窗口（隐藏 WebView2 会持续吃 GPU）");
+  }
+  if (win.visible === false) {
+    errors.push(`tauri.conf.json 的窗口 ${win.label ?? "(main)"} 不应 visible:false（隐藏 WebView2 仍会合成）`);
+  }
+}
+const windowRs = readFileSync(windowRsPath, "utf8");
+if (!/WebviewWindowBuilder::new\(\s*&app,\s*"garden"/.test(windowRs)) {
+  errors.push("show_garden_window 必须用 WebviewWindowBuilder 懒创建 garden 窗口");
+}
+if (!/hide_garden_window[\s\S]{0,500}?\.destroy\(\)/.test(windowRs)) {
+  errors.push("hide_garden_window 必须 destroy 窗口，释放 WebView2（hide 不会停渲染）");
+}
+
 if (warnings.length) {
   console.log("UI 约定检查（警告）");
   for (const w of warnings) console.log(`  ⚠ ${w}`);

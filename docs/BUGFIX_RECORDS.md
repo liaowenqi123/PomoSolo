@@ -4,6 +4,36 @@
 
 ---
 
+## 2026-12-07
+
+### 36. 桌面端启动空闲 GPU 13%：隐藏菜园子窗口的 WebView2 持续合成（主部门）
+
+**现象**：v4.8.0 桌面端启动后停在 25:00 空闲界面，任务管理器 GPU 3D 约 9–13%
+（RX 7900 XTX）；主界面没有任何可见动画。
+
+**定位过程**：
+- 用 `document.getAnimations()` 确认主界面只剩曲名 marquee，且已改为仅播放时运行；
+- 用 `Get-Counter '\GPU Engine(*)\Utilization Percentage'` 按 GPU 进程 PID 采样；
+- 临时移除 `tauri.conf.json` 里预创建的 `garden`（`visible:false`）窗口后，
+  GPU 从约 **11% 降到 0.02%**，确认根因是**隐藏窗口的 WebView2 仍在合成**，
+  不是透明窗口、clip-path 或主界面动画。
+
+**修复**：
+- 从 `tauri.conf.json` 删除预创建的 `garden` 窗口；
+- `show_garden_window` 首次打开时用 `WebviewWindowBuilder` 懒创建；
+- `hide_garden_window` 改为 `destroy()`，真正释放 WebView2；
+- 曲名 marquee 只在 `playing` 时启用，去掉常驻 `will-change`；
+- 移除计时环 SVG 的 `drop-shadow` 滤镜；
+- 窗口失焦/最小化时全局暂停 CSS 动画；`prefers-reduced-motion` 关闭装饰动画；
+- `npm run ui:check` 增加“禁止预创建隐藏窗口 / 必须懒创建 + destroy”静态检查。
+
+**验证**：
+- 同一台机器空闲 GPU：修复前约 9.6–13.2%，修复后 **0–0.02%**；
+- `cargo test --lib` 313 passed；前端测试通过；
+- 菜园子首次打开仍按 400×520 创建，关闭后释放。
+
+---
+
 ## 2026-10-20
 
 ### 29. 音乐库交互六项修复（留言板 #3；主部门）

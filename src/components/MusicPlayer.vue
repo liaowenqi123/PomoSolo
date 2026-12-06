@@ -1004,7 +1004,11 @@ if (typeof document !== "undefined") {
             }"
             :title="trackDisplay"
           >
-            <span class="music-player__track-scroll" :class="{ active: isTrackOverflow }">
+            <!-- 只在播放中滚动：暂停/空闲时不产生无限 transform 动画，避免 WebView2 持续合成 -->
+            <span
+              class="music-player__track-scroll"
+              :class="{ active: isTrackOverflow && store.playing }"
+            >
               {{ trackDisplay }}
             </span>
           </span>
@@ -1729,7 +1733,7 @@ if (typeof document !== "undefined") {
 .music-player__track-scroll {
   display: inline-block;
   white-space: nowrap;
-  will-change: transform;
+  /* 不要常驻 will-change：暂停时也会强行提升合成层；动画本身会按需提升 */
 }
 
 .music-player__track-scroll.active {

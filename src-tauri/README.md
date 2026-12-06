@@ -42,6 +42,18 @@ Rust 结构体字段名必须与前端读取名严格一致；需要 camelCase �
 - 音乐下载：`modules/downloader.rs`（reqwest + DASH 解析）；
 - 前台窗口检测：`modules/foreground_inspection.rs`（`windows` crate）。
 
+## 3.1 窗口生命周期与 GPU（4.8.0 起）
+
+**不要预创建隐藏窗口。** WebView2 的 `Window::hide()` 只隐藏 OS 窗口，不会停掉
+WebView2 控制器；隐藏窗口仍会按刷新率合成，空闲也能吃掉 10%+ GPU。
+4.8.0 的菜园子窗口就是因此从 `tauri.conf.json` 移除，改为首次打开时用
+`WebviewWindowBuilder` 懒创建，关闭时 `destroy()` 释放 WebView2。
+
+- 新增窗口：默认按“懒创建 + 关闭即销毁”实现，不要加 `visible:false` 的预创建窗口；
+- `npm run ui:check` 会拦截 `garden` 预创建 / `visible:false` / 忘记 `destroy()`；
+- 前端失焦/最小化时 `global.css` 统一 `animation-play-state: paused`；
+- 无限装饰动画（曲名 marquee、可视化条、叶片摇摆）只在真正播放/可见时运行。
+
 历史文档里出现的 `music.exe` / `music_process.rs` / Python 子进程描述属于
 Electron 时代，已不适用；以本文件和代码为准。
 

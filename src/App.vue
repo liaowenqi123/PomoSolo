@@ -44,6 +44,7 @@ import TutorialModal from "./components/TutorialModal.vue";
 import LoadingOverlay from "./components/LoadingOverlay.vue";
 import SpaceTravel from "./components/SpaceTravel.vue";
 import { showGardenWindow, enterMiniMode as enterMiniModeApi, exitMiniMode as exitMiniModeApi } from "./api/window";
+import { installWindowActivityPause } from "./utils/windowActivity";
 import { listen } from "@tauri-apps/api/event";
 import { useTimerStore, type TimerMode } from "./stores/timer";
 import { useSettingsStore } from "./stores/settings";
@@ -208,7 +209,11 @@ watch(
 );
 
 // ===== 生命周期 =====
+let stopWindowActivityPause: (() => void) | null = null;
+
 onMounted(async () => {
+  // 失焦/最小化时暂停所有 CSS 动画（WebView2 否则会继续合成，持续吃 GPU）
+  stopWindowActivityPause = installWindowActivityPause();
   await Promise.all([settings.load(), stats.load(), garden.load()]);
   timer.todayCount = stats.todayCount;
   timer.totalMinutes = stats.totalMinutes;
@@ -231,6 +236,8 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  stopWindowActivityPause?.();
+  stopWindowActivityPause = null;
   window.removeEventListener("keydown", handleKeydown);
 });
 
@@ -469,7 +476,7 @@ function onGardenClick() {
     alert("正向计时模式下菜园子不可用");
     return;
   }
-  void showGardenWindow();
+  void showGardenWindow().catch((e) => console.error("[garden] 打开窗口失败:", e));
 }
 
 // ===== AI 计划应用 =====

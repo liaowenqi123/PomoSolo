@@ -162,3 +162,24 @@ button {
   padding: 20px;
   box-sizing: border-box;
 }
+
+/* ============ 省电 / 可访问性 ============ */
+/* WebView2 在窗口失焦/最小化后仍可能持续合成无限 CSS 动画（实测会吃 GPU）。
+   失焦时统一暂停；比逐个组件加监听更可靠，也覆盖以后新增的动画。 */
+html[data-window-inactive="true"] *,
+html[data-window-inactive="true"] *::before,
+html[data-window-inactive="true"] *::after {
+  animation-play-state: paused !important;
+}
+
+/* 系统开启“减少动态效果”时，不跑装饰性动画；功能状态仍即时更新。 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}

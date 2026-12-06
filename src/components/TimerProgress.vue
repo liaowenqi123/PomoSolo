@@ -38,7 +38,7 @@ const dashOffset = computed(() => circumference * (1 - timer.progress));
       :stroke-dasharray="circumference"
       :stroke-dashoffset="dashOffset"
       transform="rotate(-90 120 120)"
-      style="transition: stroke-dashoffset 1s linear; filter: drop-shadow(0 0 6px rgba(255, 255, 255, 0.4))"
+      style="transition: stroke-dashoffset 1s linear"
     />
   </svg>
 </template>

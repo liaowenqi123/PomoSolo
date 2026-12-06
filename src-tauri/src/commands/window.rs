@@ -1,5 +1,5 @@
 use serde_json::Value;
-use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, tray::TrayIconBuilder, menu::{Menu, MenuItem}};
+use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder, tray::TrayIconBuilder, menu::{Menu, MenuItem}};
 
 /// 常量：正常模式与迷你模式窗口尺寸（CSS 像素，与旧版一致）
 const NORMAL_WIDTH: f64 = 520.0;
@@ -44,18 +44,37 @@ pub async fn cancel_always_on_top(app: AppHandle) {
     }
 }
 
+/// 显示菜园子窗口；**首次显示时才创建**，避免隐藏窗口的 WebView2 在后台持续合成。
 #[tauri::command]
-pub async fn show_garden_window(app: AppHandle) {
-    if let Some(window) = app.get_webview_window("garden") {
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
+pub async fn show_garden_window(app: AppHandle) -> Result<(), String> {
+    let window = match app.get_webview_window("garden") {
+        Some(w) => w,
+        None => {
+            let w = WebviewWindowBuilder::new(&app, "garden", WebviewUrl::App("garden.html".into()))
+                .title("菜园子")
+                .inner_size(400.0, 520.0)
+                .resizable(false)
+                .center()
+                .decorations(false)
+                .transparent(true)
+                .shadow(false)
+                .build()
+                .map_err(|e| format!("创建菜园子窗口失败: {e}"))?;
+            #[cfg(windows)]
+            disable_window_rounding(&w);
+            w
+        }
+    };
+    window.show().map_err(|e| format!("显示菜园子窗口失败: {e}"))?;
+    let _ = window.set_focus();
+    Ok(())
 }
 
+/// 关闭菜园子窗口并释放 WebView2；下次打开重新创建，避免隐藏窗口空转 GPU。
 #[tauri::command]
 pub async fn hide_garden_window(app: AppHandle) {
     if let Some(window) = app.get_webview_window("garden") {
-        let _ = window.hide();
+        let _ = window.destroy();
     }
 }
 
