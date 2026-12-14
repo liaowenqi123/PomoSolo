@@ -61,6 +61,15 @@ Electron 时代，已不适用；以本文件和代码为准。
 
 - 数据文件：`modules/data_manager.rs` 写入 Tauri `app_data_dir()` 下的
   `data.json` / `settings.json` / `garden_data.json`；
+- 菜园子并发：所有写命令必须走 `data_manager::with_garden_data` / `with_garden_file`
+  （或显式 `lock_garden_rmw`）持有整段“读→改→写”事务锁，避免 addFocus+recordFocus /
+  grow+harvest / 快速买卖并发丢更新；锁顺序 async → std，闭包内禁止重入；
+- 更新链路：`commands/update.rs` 验签绑定 minisign trusted comment 的文件名/版本 +
+  global signature；下载/种子/本地安装均校验 `is_newer`；种子分片限制 256KB/片、
+  200MB/次、4096 片且 index 严格顺序；本地安装包任意版本但必须验签（本机 latest.json →
+  同目录 `.sig` → GitHub 对应 tag latest.json）；
+- 路径安全：音频删除/播放/时长读取统一走 `resolve_song_path`，拒绝路径分隔符/`..`/绝对路径；
+  P2P 传输歌曲名走安全校验；P2P 信令保留字段（type/id/to_user_id）不可由 payload 覆盖；
 - 凭据：`modules/cloud_auth.rs` 使用 AES-256-GCM + PBKDF2-SHA512，
   JWT refresh token 自动续期；
 - 安全设计详见 [`../docs/SECURITY.md`](../docs/SECURITY.md)。

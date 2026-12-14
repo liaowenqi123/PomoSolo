@@ -4,6 +4,102 @@
 
 ---
 
+## 2026-12-15
+
+### 37. 核心计时/专注/跨天/迷你模式修复（主部门）
+
+**来源**：主部门 + 审计（timer/garden/settings/window 深审，见 `temp-debug/audit-report.md` 与逐项复现）。
+
+**修复**：
+- **工作/休息时长互相污染**：`timer` store 分别保存 `workMs` / `breakMs`；完成工作进入休息使用休息自己的时长（不再继承 25min），完成休息回到工作自己的时长；手动切换「专注/休息」恢复各自记住的预设。`Presets` 高亮改为由 `totalMs` 计算，切模式/完成后自动同步。
+- **正向计时**：`reset()` 回到 `00:00`；`start()` 不再把 0 重置成 `totalMs`；满 1 分钟在重置/切走时通过 `stopwatchDoneId` 写入统计（今日完成 + 专注分钟 + 菜园专注累计），不足 1 分钟不记；切走时恢复单次模式时长。
+- **专注模式残留到正向**：切到 `stopwatch` 时自动关闭 `focusModeEnabled` 并停掉成长/前台检测；暂停/重置守卫排除正向，避免“不可暂停、不可切模式、只能重置受罚”。
+- **专注惩罚边界**：计划项完成后的 1 秒间隙点重置视为中断（惩罚 + 停止计划）；专注会话内任意计时项自然完成即视为承诺兑现（含休息/计划项，关闭开关不惩罚）；`ForegroundWarning` 主弹窗禁用 Esc/遮罩关闭（`Modal` 新增 `closeOnEscape`，默认仍为 true），防止用 Esc 逃避 3 次警告计数。
+- **运行中应用 AI 计划**：先停止旧计划/重置当前计时，再替换 `planList` 并切到计划模式，避免 `setAppMode` 在 running 时早退造成“弹窗关了但没应用”。
+- **跨天刷新**：新增 `utils/today.ts`（零点定时 + focus/visibility 兜底）；`stats` 的今日分钟/近 7 天、`App` 今日完成数、`garden.canSignInToday`、`GardenSignin` 星期/奖励均依赖响应式 `todayKey`；`stats.syncToday()` 跨天归零今日计数并落盘；菜园子独立窗口启动时安装监听并重载数据。
+- **迷你模式退出**：托盘/点击托盘恢复时后端发 `exit-mini-mode-from-close`，前端只同步 `miniModeVisible=false`（不再重复调 API）；迷你模式 Alt+F4 通过 `CloseRequested` 的 `api.prevent_close()` 退出迷你而不是销毁主窗退出应用；进入前记录置顶态并在退出时恢复（`PINNED_BEFORE_MINI`），修复 `PinButton` 显示激活但实际取消置顶。
+- **设置开关生效**：`MusicPlayer` 的随机/音量/设备按钮按 `showShuffleBtn` / `showVolumeBtn` / `showDeviceBtn` 渲染；菜园子窗口启动时加载设置并同步 `plantWheelMode`（关闭后走传统选种）。
+- **解锁失败提示**：后端返回 `success:false + error` 时写入 `lastError`；`GardenMain.handleUnlock` 失败时显示提示（金币不足/条件未达成不再“点了没反应”）。
+- **菜园子网格溢出**：`GardenPlot.vue` 用 `repeat(3, minmax(0, 1fr))` + `.garden-plot { min-width:0 }`，修复有作物时第三列被 SVG 最小内容宽度挤出 400px 窗口；`tools/ui/regression.mjs` 新增 `garden-rich` 三列等宽/无右溢断言。
+
+**验证**：
+- `npm test`：67 文件 1319 例全过（新增 timer / App / Modal / ForegroundWarning / today / stats / GardenMain 等回归）；
+- `npx vue-tsc --noEmit`、`npm run pwa:build` 通过；
+- `npm run ui:check`、`npm run ui:test`（12/12，含菜园子网格断言）；
+- `npm run ui:shot -- --recipe desktop-garden`：三列等宽、无右溢；`ui:drive --recipe desktop-quick` 真实窗口 5 步点击全部生效。
+
+---
+
+### 38. 菜园子：解锁扣金币 + 读改写并发事务（主部门 + 后端实现）
+
+**来源**：主部门审计（`temp-debug/audit-report.md` #3/#4）。
+
+**修复**：
+- **解锁不扣金币**：Rust 新增后端权威 `PLOT_UNLOCK_CONFIG`（同前端 6/7/10/11 = 100/150/500/800 金币；8/9 = 连续签到 100 天 / 累计 5000 金币成就），校验锁定状态、金币/成就条件并在同一写事务内扣款+解锁；金币不足/条件未达成返回明确错误；已解锁重复调用幂等（不重复扣款）。
+- **并发丢更新/复制收获**：新增菜园子级 async 事务锁 `GARDEN_RMW_LOCK`（`data_manager::with_garden_data` / `with_garden_file` / `lock_garden_rmw`）；17 个写命令整段「读→改→写」串行化，锁顺序固定 async→std，纯 helper 不取锁；`garden_read` 只读不变。
+- **菜园子签到跨天**：`canSignInToday` 改依赖响应式 `todayKey`，菜园子窗口跨 00:00 自动恢复可签到；`GardenSignin` 星期标签/今日奖励自动切换；菜园子窗口启动安装 `today` 监听并重载/检查状态。
+
+**验证**：
+- `cargo test --lib`：366 passed / 0 failed / 1 ignored（garden 82 例含 12 个新解锁/并发用例；负向验证：临时绕过锁后 3 个并发用例全部失败，恢复后全绿）；
+- `npm test` 与 `npx vue-tsc --noEmit` 通过。
+
+---
+
+### 39. 音乐：循环/首播前 seek/路径穿越 + P2P/删除/设置修复（主部门 + 前端/音频实现）
+
+**来源**：主部门音乐深审（`temp-debug/loop-audit.rs`、`music-sync-repro.test.ts` 等复现）。
+
+**Rust**：
+- **循环模式 + 播放集合切错歌**：`current_song_index` 统一为全库下标；Loop/peek 按曲名定位当前歌；集合 [c,d] 当前 c 循环仍播 c，Order/Shuffle 不回归；
+- **首次播放前 seek 偷播**：无 sink 时只记录待播偏移，不建 sink；`toggle_play` 从偏移起播；`music_seek` 追加真实 `music-play-state`；暂停中 seek 保持暂停；
+- **删除/播放路径穿越**：统一 `is_safe_song_file_name` + `resolve_song_path`，拒绝空/`.`/`..`/分隔符/绝对路径/盘符/UNC/Windows 非法字符/`tags.json`；`delete_song`、`play_song`、`get_song_duration`、P2P 名称均走安全校验。
+
+**前端**：
+- **P2P 真关闭/旧回调隔离**：`p2pReceive` 句柄绑定 live controller，`close()` 清理连接/定时器/事件；播放器新增 `transferSession` 代次，旧传输的 onChunk/onComplete/onError/reverse 不得污染新歌；迟到分片不再关新接收；DJ reverse 服务按曲目/请求者跟踪；
+- **3s 兜底抢播**：`finalizeTransfer` 3s 定时器绑定歌曲/代次，切歌/切本地歌/退出同步即取消；合并后校验 `lastDjTargetSongId`；
+- **删除链路**：`ctxDelete` 跳过当前播放歌并如实报告已删/跳过/失败；`prunePlaySet`/`reconcilePlaySetWithPlaylist` 剔除幽灵成员；`playSet` 清空时复位状态；
+- **听众锁**：右键「播放」与行点击一致遵守 `controlsDisabled`；
+- **恢复/缓存**：`request_song` 本地 `failed` 同歌可重试；`nextSongHint` 在播放模式/集合/seek 变化后作废；
+- **标签弹窗**：Esc 只关弹窗（document 捕获 + 阻止冒泡），播放器全局 Esc 在弹窗打开时直接返回；弹窗内 pointerdown 不再误关底层音乐库；`createDir` 拒绝同名/派生目录重复计数；改标签选已有次要标签时保留旧主标签；
+- **设置与自习室**：`showShuffleBtn`/`showVolumeBtn`/`showDeviceBtn` 生效；`StudyRoom` 重开恢复心跳/刷新；榜单/模式小按钮由 20×20 提至 24×24。
+
+**验证**：
+- `cargo test --lib`：366 passed / 0 failed / 1 ignored（audio_player 53、music 9）；
+- `npm test`：67 文件 1319 例全过（新增 music store / p2p / MusicPlayer / MusicTagModal / StudyRoom 回归）；
+- `npx vue-tsc --noEmit`、`npm run ui:check`、`npm run ui:test` 通过；`ui:drive --recipe desktop-quick` 真实窗口小热区由 4 条降为 2 条（剩余为侧边栏/播放器收起把手）。
+
+---
+
+### 40. 更新链路安全加固 + Rust 健壮性（主部门 + 后端实现）
+
+**来源**：主部门 + 后端安全审计。
+
+**修复**：
+- **验签绑定版本**：新增 minisign 解析 + `verify_installer_for_version`（Ed25519 主签名 + trusted comment 的 `file:PomoSolo_<version>_x64-setup.exe` + global signature）；生产路径三处（`finish_download` / `finish_seed_install` / `install_local_installer`）统一切换；`check_update` / 下载 / 种子 begin 前置 `signature_binds_version`。
+- **防降级/重放**：`download_and_install` / `finish_download` / `update_seed_download_begin` / `finish_seed_install` 校验版本合法且 `is_newer(current)`（含 Beta 开关语义）；旧版本直接拒绝并清理临时文件。
+- **种子分片限制**：单块 ≤256KB、累计 ≤200MB、总片数 ≤4096、`chunk_index` 严格顺序、total 前后一致；异常清会话并删除临时文件。
+- **本地安装包**：保留任意版本覆盖安装语义，但执行前必须验签——签名依次取自本机 `installers/latest.json`（版本一致）→ 同目录 `<exe>.sig` → GitHub `releases/download/v<ver>/latest.json`（校验 version + url basename + 版本绑定）；文件名不符/无签名/验签失败均拒绝。
+- **UTF-8 panic**：`server_api::truncate` 与 `downloader` 的 ffmpeg stderr 截尾改为字符边界安全，修复中文响应/stderr 触发 `panic=abort` 闪退。
+- **P2P 信令保留字段**：`ws::build_message` 最后写入 `type`/`id`，`p2p_signal` 跳过 `type`/`id`/`to_user_id`，防止 payload 篡改消息类型/目标用户。
+
+**验证**：
+- `cargo test --lib`：366 passed / 0 failed / 1 ignored（update 65 例 + 22 个新安全用例）；
+- 真实开发物离线验证：4.1.0 exe + `.sig` 完整通过（主签名 + global sig + 版本绑定）；4.5.16 真实 GitHub/服务器 latest.json 绑定与 global sig 通过；`deprecated/old-builds/PomoSolo_4.1.1_x64-setup.exe` 与其 `.sig` 本体不匹配（旧 `verify_installer` 同样失败，属归档文件问题，建议后续核查）；
+- 残留风险：验签→spawn 的本地同用户 TOCTOU；HTTP 下载无大小上限、GitHub 源仍走系统代理；旧 tag 在线校验依赖其发布 latest.json（否则需同目录 `.sig`）。
+
+---
+
+### 41. 工程/UI 取证小修（主部门）
+
+- 新增 `public/favicon.ico`（从应用图标复制），修复 `index.html` / `garden.html` 引用 `/favicon.ico` 但文件不存在导致的 404，UI 审计不再每张图报 1 个 error；
+- `tools/ui/regression.mjs` 新增菜园子 3 列网格断言（见第 37 条），`ui:test` 12 项全过；
+- 清理 `build/test-.tex` / `build/test-/` 等误留的 LaTeX 测试产物；测试/真机运行后还原被迁移写入的 `music-player/music/tags.json`、`src/pwa/public/music-manifest.json` 等生成文件；
+- 文档同步：`docs/FEATURES.md`、`docs/modules/sidebar-and-modes.md`、`docs/modules/music-player.md`、`docs/SECURITY.md`、`docs/AUTO_UPDATE_DESIGN.md`、`src-tauri/README.md`、`tools/ui/README.md`。
+
+**验证**：`npm test`（67 文件 1319 例）、`cargo test --lib`（366 passed / 1 ignored）、`npx vue-tsc --noEmit`、`npm run ui:check`、`npm run ui:test`（12/12）、`npm run pwa:build`、`npm run ui:drive -- --recipe desktop-quick` 均通过；`docs:check` / `versions:check` 见提交前最终验证。
+
+---
+
 ## 2026-12-07
 
 ### 36. 桌面端启动空闲 GPU 13%：隐藏菜园子窗口的 WebView2 持续合成（主部门）

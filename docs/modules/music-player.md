@@ -581,15 +581,15 @@ v4.5.8 在 `server-planning/API-implementation.md` 留言的三项服务器需�
 | 曲名文本       | 第 1 行        | 左 2，flex:1     | 12px      | `.music-player__track-name` |
 | 🔊 音量按钮    | 第 1 行        | 右 3             | 24×24 圆形 | `.music-btn`（基础）   |
 | 🎧 设备按钮    | 第 1 行        | 右 2             | 24×24 圆形 | `.music-btn`           |
-| 📋 播放列表按钮 | 第 1 行        | 最右             | 20×20 圆形 | `.music-btn--small` + `.music-playlist-btn` |
+| 📋 播放列表按钮 | 第 1 行        | 最右             | 24×24 圆形 | `.music-playlist-btn`（跟随基础 `.music-btn`） |
 | 当前时间       | 第 2 行        | 最左             | 36px 宽   | `.music-progress__time` |
 | 进度条         | 第 2 行        | 中间，flex:1     | 高 4px    | `.music-progress__bar` |
 | 总时长         | 第 2 行        | 最右             | 36px 宽   | `.music-progress__time` |
-| 📊 榜单按钮    | 第 3 行        | 绝对定位 left:0  | 20×20 圆形 | `.music-btn--small` + `.music-charts-btn` |
+| 📊 榜单按钮    | 第 3 行        | 绝对定位 left:0  | 24×24 圆形 | `.music-btn--small` + `.music-charts-btn` |
 | ⏮ 上一首       | 第 3 行        | 中间左           | 32×32 圆形 | `.music-btn--prev`     |
 | ▶/⏸ 播放       | 第 3 行        | 中间居中         | 38×38 圆形 | `.music-btn--play`     |
 | ⏭ 下一首       | 第 3 行        | 中间右           | 32×32 圆形 | `.music-btn--next`     |
-| 🔀 模式按钮    | 第 3 行        | 绝对定位 right:0 | 20×20 圆形 | `.music-btn--mode`     |
+| 🔀 模式按钮    | 第 3 行        | 绝对定位 right:0 | 24×24 圆形 | `.music-btn--mode`     |
 
 ### 5.3 浮层（绝对定位，向上弹出）
 
@@ -901,6 +901,24 @@ npm run ui:drive -- --recipe desktop-music-panel
 | 内置目录后有一个不明数字 `1` | 目录计数按 path 去重，同目录多首歌只算 1；且数字无单位 | `buildDirTree` 支持 `key`（歌曲名）计数；目录行显示 `N 首`，tooltip 区分"本目录 / 含子目录" |
 
 验证：`npm test`（MusicPlayer + musicLibrary 新增用例）、`cargo test --lib`（`test_create_dir_registry_and_rename_delete`）、`npm run ui:shot -- --recipe desktop-music-library`（注意配方已改为先点 📋 再点 ⤢，否则只截到紧凑浮层）。
+
+### 8.8 2026-12 深度审计修复（播放/传输/删除/设置）
+
+| 问题 | 根因 | 修复 |
+|---|---|---|
+| 单曲循环 + 播放集合切错歌（集合 [c,d] 当前 c，循环却放 d） | `current_song_index` 在全库下标与 active_list 下标间混用 | 统一为全库下标；Loop/peek 按曲名定位当前歌；新增 `test_loop_with_active_list_repeats_current_song` 等 |
+| 首次播放前 seek 偷播 / UI 状态不同步 | 无 sink 时 `seek` 回退 `play_song` 并立即发声，命令只发 progress | 无 sink 时记录待播偏移，不建 sink；`toggle_play` 从偏移起播；`music_seek` 追加真实 `music-play-state` |
+| 删除可路径穿越 | `delete_song` 直接 `music_dir.join(name)` | 统一 `is_safe_song_file_name` + `resolve_song_path`，拒绝空/`..`/分隔符/绝对路径/tags.json |
+| 听众 3s 兜底把旧歌抢播 | 定时器只判 `trackName === songId`，DJ 3s 内切本地歌仍被 finalize | 新增 finalize token / 取消定时器；合并后校验 DJ 目标 `lastDjTargetSongId` |
+| 旧 P2P 回调污染新传输 / `close()` 是空操作 | `p2pReceive` 建连后 close 不清 live controller；回调不校验传输目标 | 句柄绑定 live controller，close 真清理；传输回调校验 `songId + transferSession`；迟到分片不关新接收 |
+| 删除当前歌仍 toast 成功 / 集合幽灵成员 | 删除命令被 Rust 拒绝但前端按数量提示；`playSet` 不随歌单收敛 | 跳过当前歌并如实提示；`prunePlaySet` / `reconcilePlaySetWithPlaylist` 同步集合与歌单 |
+| 听众右键「播放」绕过 DJ 锁 | `ctxPlay` 未检查 `controlsDisabled` | 与行点击一致禁用，菜单按钮同步 `:disabled` |
+| `request_song` 失败后不再重试 / `nextSongHint` 旧缓存 | 失败状态无恢复；hint 只按 `forTrack` 缓存 | 同歌再次请求/广播清 failed 重试；播放模式/集合/seek 变化作废旧 hint |
+| 标签弹窗 Esc 误关底层音乐库 | Modal 与播放器全局 Esc 同时响应 | 标签弹窗在 document 捕获阶段处理 Esc 并阻止冒泡；播放器在 `tagModalVisible` 时直接返回 |
+| 设置开关无效 | `showShuffleBtn` / `showVolumeBtn` / `showDeviceBtn` 无消费方 | 播放器对应按钮 `v-if` 生效 |
+| 自习室重开不恢复心跳 | `visible` 关闭时清理定时器，重开未重启 | `visible` 变 true 时恢复 `startRefresh`（5s 心跳 / 15s 刷新） |
+
+验证：`npm test`（新增 music store / p2p / MusicPlayer / MusicTagModal / StudyRoom 回归）、`npx vue-tsc --noEmit`、`npm run ui:check`、`npm run ui:test`；真实窗口 `ui:drive --recipe desktop-quick` 小热区从 4 条降到 2 条（剩余为侧边栏/播放器收起把手）。
 
 ---
 

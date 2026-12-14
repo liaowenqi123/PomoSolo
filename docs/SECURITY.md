@@ -427,8 +427,17 @@ PomoSolo 支持两种 API 模式：
 
 ### 7.6 进程层
 
-- Python 子进程（`music.exe`）通过 stdin/stdout JSON 通信，无身份认证。本地攻击者理论上可注入命令，但需要先获取进程句柄
+- 当前桌面端为 **Tauri v2 + 纯 Rust**，音频/下载/前台检测均无 Python 子进程（历史 Electron 版 `music.exe` 等已归档到 `deprecated/`）
 - Rust 主进程崩溃时 `panic = "abort"` 直接退出，无 panic 信息泄露到日志（release 模式 `strip = true`）
+- 已修复非 JSON 响应截断的 UTF-8 越界 panic（`server_api::truncate`、`downloader` stderr 截尾），避免恶意/异常中文响应触发闪退
+
+### 7.7 更新与 P2P 传输链路
+
+- **更新验签**：Ed25519 主签名 + minisign `trusted comment` / global signature + `file:` 版本绑定；下载/种子/本地安装均要求目标版本 `is_newer(current)`（防降级/重放）。详见 `docs/AUTO_UPDATE_DESIGN.md`。
+- **本地安装包**：保持任意版本覆盖安装语义，但必须从本机 latest.json / 同目录 `.sig` / GitHub 对应 tag latest.json 取得签名并通过版本绑定验签；无签名即拒绝。
+- **种子下载**：分片大小/累计/总片数/index 顺序均设上限；超限即失败并清理临时文件。
+- **P2P 信令**：`p2p_signal` 的 payload 不可覆盖 `type` / `id` / `to_user_id`（`ws::build_message` 最后写入保留字段），防止伪造消息类型或改投目标。
+- **残留风险**：验签→启动安装器之间存在本地同用户 TOCTOU；HTTP 下载无大小上限；同步听歌/P2P 的服务器侧权限校验仍在线上服务端（客户端无法单独兜底，见服务器部门待办）；本地安装包整文件读入内存（约 18–40MB）。
 
 ---
 

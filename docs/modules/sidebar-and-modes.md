@@ -540,6 +540,15 @@ Vue 重新渲染：
 - `disabled` prop 绑定 `timer.phase !== 'ready'`，运行中不可切换。
 - 开启后由 `App.vue` 的 `focusModeEnabled` ref 接管，传给前台检测/菜园子等模块使用。
 - 状态文案始终显示"开启"/"关闭"，颜色随 active 切换。
+- **进入正向自动退出专注**：`setAppMode('stopwatch')` 后 App 监听 `timer.appMode`，主动关闭专注开关并停掉成长/前台检测；否则正向模式隐藏了专注开关，却仍受“专注运行中禁止暂停/切模式”约束。
+- **惩罚边界**：运行中重置、计划项完成后的 1 秒间隙重置都视为中断；专注会话内任意计时项（工作/休息/计划项）自然完成后，即使用户随后关闭专注开关也不惩罚（详见 `docs/FEATURES.md` 惩罚机制）。
+- **警告弹窗不可 Esc 跳过**：`ForegroundWarning` 主弹窗传 `:close-on-escape="false"` + `:close-on-background="false"` + `:show-close="false"`，只能通过「知道了」/「不是娱乐」推进警告计数；`Modal` 默认仍允许 Esc 关闭其他弹窗。
+
+### 6.5 工作/休息时长与正向计时
+
+- `timer` store 分别保存 `workMs` / `breakMs`；`setMode` 恢复目标模式自己的时长，`complete()` 不再用 `setModeKeepTime` 继承上一段 `totalMs`。
+- 单次模式预设通过 `timer.setPresetTime(minutes)` 写入当前模式；`Presets` 高亮直接由 `totalMs` 计算，切模式/完成后自动同步。
+- 正向计时 `reset()` 回到 `00:00`，`start()` 不会把 0 重置成 `totalMs`；累计满 1 分钟在重置/切走时由 `stopwatchDoneId` 通知 App 写入统计。
 
 ---
 
@@ -593,7 +602,16 @@ Vue 重新渲染：
 **排查**：
 1. 确认 `exitMiniMode` 同时调用了 `miniModeVisible = false`（前端）和 `exitMiniModeApi()`（Rust 恢复窗口尺寸）。
 2. 确认 `.container` 用的是 `v-show`（不是 `v-if`），否则退出迷你模式时主界面需要重建，MusicPlayer 等状态丢失。
-3. 确认 Rust `exit_mini_mode` 恢复了 `always_on_top: false`、`minimizable: true`、`skip_taskbar: false`，否则窗口仍置顶/不可最小化/不在任务栏。
+3. 确认 Rust `exit_mini_mode` / `do_exit_mini_mode` 恢复了**进入迷你模式前的**置顶态（`PINNED_BEFORE_MINI`，不是固定 `false`）、`minimizable: true`、`skip_taskbar: false`，否则窗口仍置顶/不可最小化/不在任务栏。
+4. 托盘恢复路径由 Rust 发 `exit-mini-mode-from-close` 事件，前端只把 `miniModeVisible` 置 false（不要再次调用 `exitMiniModeApi`）；迷你模式下的 Alt+F4 由 `CloseRequested` 的 `api.prevent_close()` 拦截后走同一退出逻辑。
+
+### 7.11 正向计时下无法暂停/无法切模式
+
+**排查**：
+1. 检查切入 `stopwatch` 时专注模式是否被清掉（`App.vue` watch `timer.appMode`）；正向模式隐藏了 `FocusModeSwitch`，若 `focusModeEnabled` 残留，暂停守卫会一直拦截。
+2. 检查 `onToggleClick` / `onResetClick` 的专注守卫是否排除了 `timer.appMode === 'stopwatch'`。
+3. 检查 `timer.start()` 是否只在非正向模式才把 `remainingMs <= 0` 重置为 `totalMs`；正向应从 `00:00` 起累加。
+4. 检查 `timer.reset()` 在正向模式是否把 `remainingMs` 归零（而不是恢复 `totalMs`）。
 
 ### 7.8 备注框盖住时钟圆环
 

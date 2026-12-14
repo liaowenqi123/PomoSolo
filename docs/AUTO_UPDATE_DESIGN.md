@@ -9,6 +9,20 @@
 > `update-status: downloading`）→ 校验 Ed25519 签名（公钥来自 `tauri.conf.json` plugins.updater.pubkey）
 > → 启动安装器并退出应用。`tauri-plugin-updater` 的 endpoints 编译期固定无法运行时切换，故未复用其检查/安装路径。
 >
+> ⚠️ **2026-12 安全加固（主部门）**：
+> - **验签绑定版本**：生产路径统一走 `verify_installer_for_version`，除 Ed25519 主签名外还校验
+>   minisign `trusted comment` 的 `file:PomoSolo_<version>_x64-setup.exe` 与 global signature；换文件名/
+>   换版本号/篡改 trusted comment 一律拒绝（真实 4.1.0 发布物与 4.5.16 latest.json 离线验证通过）。
+> - **防降级/重放**：`download_and_install` / `update_seed_download_begin` / `finish_download` /
+>   `finish_seed_install` 均要求目标版本合法且 `is_newer(current)`；未来版本开启 Beta 语义。
+> - **种子分片限制**：单块 ≤ 256KB、累计 ≤ 200MB、总片数 ≤ 4096、`chunk_index` 严格顺序且 total 一致；
+>   超限/乱序立即失败并删除临时文件，防恶意种子写满磁盘。
+> - **本地安装包**：仍支持任意版本，但执行前必须验签——签名依次取自本机 `installers/latest.json`
+>   （版本匹配）→ 同目录 `<exe>.sig` → GitHub `releases/download/v<version>/latest.json`
+>   （校验 version 与 url basename）；命名不符或拿不到签名即拒绝，不再静默执行未签名 exe。
+> - **残留风险**：验签→spawn 之间本地同用户 TOCTOU；HTTP 下载尚无大小上限、GitHub 源仍走系统代理；
+>   在线校验依赖对应 tag 发布了 latest.json（旧 tag 需同目录 `.sig`）。
+>
 > ⚠️ **插件 endpoints 必须只含 https（v4.5.16 闪退修复）**：`tauri-plugin-updater` 仍注册在 `lib.rs` 但完全不参与
 > 检查/下载/安装。它的 `plugins.updater.endpoints` 配置在**插件初始化时**校验，**非 https 端点会直接 panic → 应用启动即闪退**
 > （v4.5.15 曾用 `http://115.159.49.112/...` 踩坑，进程起来几秒消失 / WebView2 报 localhost 拒绝连接）。
@@ -96,7 +110,8 @@
 > 请求-响应）+ `commands/update.rs`（update_seed_download_begin/chunk/abort + `SeedDownload` 全局单会话）；
 > 前端 `api/seed.ts`（4 个命令封装）+ `api/update.ts`（signature + 3 个 seed 下载命令）+ `seed.ts`（管理器
 > start/stop + 30s 心跳）+ `stores/settings.ts`（shareInstaller 开关）+ `SettingsPanel.vue`（开关 UI + trySeedDownload）。
-> 收齐判定用 `chunk_received` 纯函数（index+1 >= total，乱序取 max；total 未定时只累计不判定）。
+> 收齐判定用 `chunk_received` 纯函数（index+1 >= total；total 未定时只累计不判定）；
+> 2026-12 起写片前还会校验顺序 index、单块与累计上限（见上方安全加固）。
 > 打洞/建连/传输全部复用现有 WebRTC 栈（浏览器原生 `RTCPeerConnection` + 服务器 peer:* 信令，见 P2P 架构文档），
 > 客户端零新增依赖。
 
