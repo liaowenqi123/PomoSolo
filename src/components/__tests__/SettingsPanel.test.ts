@@ -853,13 +853,24 @@ describe("SettingsPanel.vue", () => {
     const callbacks = receiveOpts!.callbacks as { onError: (err: string) => void };
     callbacks.onError("NAT 打洞失败");
     await flushPromises();
+    // reverse 从 index 0 重新开始：必须先 abort 旧会话 + 重新 begin 重置已收片序号
+    // （否则 Rust 的顺序校验会拒绝 reverse 的首片）
+    expect(invokeMock).toHaveBeenCalledWith("update_seed_download_abort");
+    const beginCalls = (invokeMock.mock.calls as unknown[][]).filter(
+      (c) => c[0] === "update_seed_download_begin",
+    );
+    expect(beginCalls).toHaveLength(2);
+    expect(beginCalls[1][1]).toMatchObject({
+      version: "4.6.0-beta.0",
+      signature: "dW50cnVzdGVk...",
+      allowBeta: false,
+    });
     expect(invokeMock).toHaveBeenCalledWith("p2p_reverse_transfer_request", {
       toUserId: "peer-uuid",
       songId: "",
       version: "4.6.0-beta.0",
     });
     expect(sendOpts).toMatchObject({ peerId: "peer-uuid", role: "offerer", sender: "answerer" });
-    expect(invokeMock).not.toHaveBeenCalledWith("update_seed_download_abort");
 
     // reverse 也失败 → 中止种子会话 + 回退服务器/GitHub
     const sendCallbacks = sendOpts!.callbacks as { onError: (err: string) => void };
@@ -870,5 +881,56 @@ describe("SettingsPanel.vue", () => {
       source: "github",
       allowBeta: false,
     });
+  });
+
+  it("P2P 并发到达的分片必须按 index 串行落盘（防 Rust 顺序校验误判乱序）", async () => {
+    const chunkCalls: Array<Record<string, unknown> | undefined> = [];
+    let releaseFirstChunk: (() => void) | null = null;
+    invokeMock.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "check_update") {
+        return Promise.resolve({
+          version: "4.8.0",
+          notes: "",
+          date: null,
+          signature: "dW50cnVzdGVk...",
+        });
+      }
+      if (cmd === "update_seed_download_chunk") {
+        chunkCalls.push(args);
+        // 第一片故意挂起，验证后续片不会抢先 invoke
+        if (chunkCalls.length === 1) {
+          return new Promise<void>((resolve) => {
+            releaseFirstChunk = resolve;
+          });
+        }
+      }
+      return Promise.resolve(undefined);
+    });
+    seedApi.seedList.mockResolvedValue([{ userId: "peer-uuid", username: "种子用户" }]);
+    let receiveOpts: Record<string, unknown> | null = null;
+    p2pApi.p2pReceive.mockImplementation((opts: Record<string, unknown>) => {
+      receiveOpts = opts;
+      return { close: vi.fn() };
+    });
+    const wrapper = mountComponent();
+    await setupAvailableDownload(wrapper);
+    await updateBtn(wrapper).trigger("click");
+    await flushPromises();
+
+    const onChunk = receiveOpts!.onChunk as (
+      chunk: Uint8Array,
+      index: number,
+      total: number,
+    ) => Promise<void>;
+    const p0 = onChunk(new Uint8Array([0]), 0, 2);
+    const p1 = onChunk(new Uint8Array([1]), 1, 2);
+    await flushPromises();
+
+    // 第一片未返回前，第二片不能进入 Rust（否则并发 invoke 的入锁顺序不可控）
+    expect(chunkCalls).toHaveLength(1);
+    expect(chunkCalls[0]?.chunkIndex).toBe(0);
+    releaseFirstChunk!();
+    await Promise.all([p0, p1]);
+    expect(chunkCalls.map((c) => c?.chunkIndex)).toEqual([0, 1]);
   });
 });

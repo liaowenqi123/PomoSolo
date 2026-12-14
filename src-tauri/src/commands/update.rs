@@ -1485,9 +1485,24 @@ fn powershell_encoded(script: &str) -> String {
 }
 
 /// 从安装包文件名提取版本号（"PomoSolo_4.6.6_x64-setup.exe" → "4.6.6"）
+///
+/// 兼容浏览器/资源管理器重复下载生成的 `PomoSolo_<ver>_x64-setup (1).exe` 形态：
+/// 仅剥离末尾的 ` (数字)`，版本号本身仍由 trusted comment 与签名绑定。
 fn extract_installer_version(name: &str) -> Option<String> {
-    let base = name.strip_prefix("PomoSolo_")?;
-    let base = base.strip_suffix("_x64-setup.exe")?;
+    let stem = name.strip_suffix(".exe")?;
+    let stem = match stem.rfind(" (") {
+        Some(i) if stem.ends_with(')') => {
+            let suffix = &stem[i + 2..stem.len() - 1];
+            if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+                &stem[..i]
+            } else {
+                stem
+            }
+        }
+        _ => stem,
+    };
+    let base = stem.strip_prefix("PomoSolo_")?;
+    let base = base.strip_suffix("_x64-setup")?;
     Some(base.to_string())
 }
 
@@ -1600,13 +1615,15 @@ fn remote_signature_from_latest_json(text: &str, version: &str) -> Option<String
     Some(platform.signature.clone())
 }
 
-/// 通过 HTTPS（直连，不走用户系统代理）获取对应版本 tag 的 latest.json 签名。
+/// 通过 HTTPS 获取对应版本 tag 的 latest.json 签名。
+///
+/// 与 GitHub 更新源一致走系统代理（用户常靠代理访问 GitHub）；无代理时等效直连。
 async fn fetch_remote_local_signature(version: &str) -> Option<String> {
     if !is_valid_version(version) {
         return None;
     }
     let url = github_tag_latest_json_url(version);
-    let resp = update_client(false)
+    let resp = update_client(true)
         .get(&url)
         .header("User-Agent", "PomoSolo-Updater")
         .timeout(std::time::Duration::from_secs(15))
@@ -1741,6 +1758,8 @@ struct SeedDownload {
     received_bytes: u64,
     /// 安装包 Ed25519 签名（来自 latest.json）
     signature: String,
+    /// 是否允许预发布版本（与 check/download 的 Beta 开关保持一致）
+    allow_beta: bool,
 }
 
 fn seed_download_mutex() -> &'static tokio::sync::Mutex<Option<SeedDownload>> {
@@ -1830,6 +1849,7 @@ fn validate_seed_chunk(
 pub async fn update_seed_download_begin(
     version: String,
     signature: String,
+    allow_beta: Option<bool>,
 ) -> Result<(), String> {
     if cfg!(debug_assertions) {
         return Err("开发模式不支持安装更新".to_string());
@@ -1845,7 +1865,8 @@ pub async fn update_seed_download_begin(
     if signature.len() > 8192 {
         return Err("种子下载签名数据异常（过长）".to_string());
     }
-    validate_newer_version(&version, env!("CARGO_PKG_VERSION"))?;
+    let allow_beta = allow_beta.unwrap_or(false);
+    validate_target_version(&version, env!("CARGO_PKG_VERSION"), allow_beta)?;
     if !signature_binds_version(&signature, &version) {
         return Err("种子下载签名与版本不匹配，已拒绝".to_string());
     }
@@ -1862,6 +1883,7 @@ pub async fn update_seed_download_begin(
         received_chunks: 0,
         received_bytes: 0,
         signature,
+        allow_beta,
     });
     Ok(())
 }
@@ -1932,9 +1954,10 @@ pub async fn update_seed_download_chunk(
         let version = sd.version.clone();
         let dest = sd.dest.clone();
         let signature = sd.signature.clone();
+        let allow_beta = sd.allow_beta;
         *guard = None; // 收齐后清会话
         drop(guard);
-        finish_seed_install(&app, &dest, &signature, &version).await?;
+        finish_seed_install(&app, &dest, &signature, &version, allow_beta).await?;
     }
     Ok(())
 }
@@ -2016,9 +2039,10 @@ async fn finish_seed_install(
     dest: &PathBuf,
     signature: &str,
     version: &str,
+    allow_beta: bool,
 ) -> Result<(), String> {
     let check = (|| -> Result<(), String> {
-        validate_newer_version(version, env!("CARGO_PKG_VERSION"))?;
+        validate_target_version(version, env!("CARGO_PKG_VERSION"), allow_beta)?;
         let pubkey = get_update_pubkey(app)?;
         if !signature_binds_version(signature, version) {
             return Err("安装包签名与版本不匹配，已拒绝安装".to_string());
@@ -2601,6 +2625,7 @@ mod tests {
             received_chunks: 0,
             received_bytes: 0,
             signature: "sig".to_string(),
+            allow_beta: false,
         }
     }
 
@@ -2955,6 +2980,11 @@ mod tests {
         assert_eq!(
             validate_local_installer_filename("PomoSolo_4.8.0-beta.0_x64-setup.exe").unwrap(),
             "4.8.0-beta.0"
+        );
+        // 浏览器重复下载改名（Windows 常见）：版本提取不受影响
+        assert_eq!(
+            validate_local_installer_filename("PomoSolo_4.8.0_x64-setup (1).exe").unwrap(),
+            "4.8.0"
         );
     }
 

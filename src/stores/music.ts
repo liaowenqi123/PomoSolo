@@ -586,15 +586,20 @@ export const useMusicStore = defineStore("music", () => {
    */
   const nextSongHint = ref<{ forTrack: string; songId: string | null }>({ forTrack: "", songId: null });
   let nextHintRefreshing = false;
+  /** 失效代数：invalidate 后，在途 peek 的回包必须丢弃（否则模式切换后会把旧 next_song_id 写回缓存） */
+  let nextHintEpoch = 0;
   /** 刷新"下一首"提示（异步、去重；失败就置空，不影响任何同步逻辑） */
   async function refreshNextSongHint(): Promise<void> {
     if (nextHintRefreshing) return;
     nextHintRefreshing = true;
     const forTrack = trackName.value;
+    const epoch = nextHintEpoch;
     try {
-      nextSongHint.value = { forTrack, songId: (await musicPeekNext()) ?? null };
+      const songId = (await musicPeekNext()) ?? null;
+      // 回包期间模式/集合/歌单发生变化 → 该提示已失效，丢弃
+      if (epoch === nextHintEpoch) nextSongHint.value = { forTrack, songId };
     } catch {
-      nextSongHint.value = { forTrack, songId: null };
+      if (epoch === nextHintEpoch) nextSongHint.value = { forTrack, songId: null };
     } finally {
       nextHintRefreshing = false;
     }
@@ -606,6 +611,7 @@ export const useMusicStore = defineStore("music", () => {
    * 听众据此预取错歌（真正切歌时仍要现场下载）。
    */
   function invalidateNextSongHint(): void {
+    nextHintEpoch += 1;
     nextSongHint.value = { forTrack: "", songId: null };
   }
 
@@ -1159,6 +1165,8 @@ export const useMusicStore = defineStore("music", () => {
     const serveKey = `${songId}|${requesterId}`;
     try {
       const first = await musicReadSongChunkBin(songId, 0);
+      // await 期间可能已切歌：切歌后旧 reverse 服务不能再挂起/推送
+      if (songId !== trackName.value) return;
       if (!first.success || !first.total_chunks || !first.chunk_size) return;
       const totalChunks = first.total_chunks;
       const chunkSize = first.chunk_size;
@@ -1166,6 +1174,9 @@ export const useMusicStore = defineStore("music", () => {
       const K = Math.min(Math.max(parallel, 1), 4);
       const segChunks = K > 1 ? Math.ceil(totalChunks / K) : totalChunks;
       const handles: P2PHandle[] = [];
+      // 记录已成功建连的句柄：15s 兜底只允许关闭仍在等 offer 的挂起，
+      // 不能掐断已经建连的慢速传输（p2pReceive.close() 现在会真关 live 连接）。
+      const opened = new Set<P2PHandle>();
       // 同一请求者重复请求同一首歌：先关掉旧挂起（p2pReceive 同 peer/tag 会互相覆盖）
       const prev = reverseServeHandles.get(serveKey);
       if (prev) {
@@ -1184,7 +1195,8 @@ export const useMusicStore = defineStore("music", () => {
         const segCount = Math.min(segChunks, totalChunks - base);
         if (segCount <= 0) break;
         const tag = K > 1 ? `p${k}` : undefined;
-        const handle = p2pReceive({
+        let handle!: P2PHandle;
+        handle = p2pReceive({
           peerId: requesterId,
           role: "answerer",
           sender: "answerer", // reverse：本机（持有端）作 answerer 发数据
@@ -1203,6 +1215,7 @@ export const useMusicStore = defineStore("music", () => {
             return new Uint8Array(res.data);
           },
           callbacks: {
+            onOpen: () => opened.add(handle),
             onComplete: reportDone,
             onError: (err) => {
               console.warn("[MusicStore] reverse 直传失败，走服务器中转:", err);
@@ -1215,8 +1228,14 @@ export const useMusicStore = defineStore("music", () => {
       reverseServeHandles.set(serveKey, handles);
       // 兜底：offer 一直不来则关闭挂起（防残留）
       window.setTimeout(() => {
-        handles.forEach((h) => h.close());
-        if (reverseServeHandles.get(serveKey) === handles) reverseServeHandles.delete(serveKey);
+        const anyOpened = handles.some((h) => opened.has(h));
+        handles.forEach((h) => {
+          if (!opened.has(h)) h.close();
+        });
+        // 只要还有已建连的传输，就保留句柄表供切歌/退出时统一关闭
+        if (!anyOpened && reverseServeHandles.get(serveKey) === handles) {
+          reverseServeHandles.delete(serveKey);
+        }
       }, 15_000);
     } catch (e) {
       console.warn("[MusicStore] reverse 服务初始化失败:", e);

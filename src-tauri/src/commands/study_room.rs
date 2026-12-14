@@ -136,6 +136,16 @@ fn encode_path_segment(input: &str) -> String {
     out
 }
 
+/// 校验房间 id：非空，且不能是纯 `.` / `..`（百分号编码后 URL 解析器仍会归一化点段，
+/// 从而把 `/rooms/..` 变成 `/api/v1/`，命中错误路由）。
+fn validate_room_id(room_id: &str) -> Result<(), String> {
+    let trimmed = room_id.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err("房间 ID 非法".to_string());
+    }
+    Ok(())
+}
+
 // ============ Tauri commands ============
 
 /// 获取活跃的自习室列表（REST GET /api/v1/rooms）
@@ -248,6 +258,7 @@ pub async fn study_room_get_detail(
     room_id: String,
 ) -> Result<StudyRoom, String> {
     let token = require_token(&state).await?;
+    validate_room_id(&room_id)?;
 
     let path = format!("/api/v1/rooms/{}", encode_path_segment(&room_id));
     let (status, body) = match server_api::get(&path, Some(&token)).await {
@@ -269,6 +280,7 @@ pub async fn study_room_delete(
     room_id: String,
 ) -> Result<bool, String> {
     let token = require_token(&state).await?;
+    validate_room_id(&room_id)?;
 
     let path = format!("/api/v1/rooms/{}", encode_path_segment(&room_id));
     let (status, resp_body) = match server_api::delete(&path, Some(&token)).await {
@@ -298,6 +310,7 @@ pub async fn study_room_update(
     password: Option<String>,
 ) -> Result<bool, String> {
     let token = require_token(&state).await?;
+    validate_room_id(&room_id)?;
 
     let mut body = serde_json::Map::new();
     if let Some(v) = is_public {
@@ -341,6 +354,7 @@ pub async fn study_room_get_ranking(
     room_id: String,
 ) -> Result<Vec<StudyRoomRankingEntry>, String> {
     let token = require_token(&state).await?;
+    validate_room_id(&room_id)?;
 
     let path = format!(
         "/api/v1/rooms/{}/leaderboard?period=today",
@@ -563,5 +577,15 @@ mod tests {
         assert_eq!(encode_path_segment("a?x=1#y"), "a%3Fx%3D1%23y");
         // 中文按 UTF-8 字节编码
         assert_eq!(encode_path_segment("房间"), "%E6%88%BF%E9%97%B4");
+    }
+
+    #[test]
+    fn test_validate_room_id_rejects_empty_and_dot_segments() {
+        assert!(validate_room_id("").is_err());
+        assert!(validate_room_id("   ").is_err());
+        assert!(validate_room_id(".").is_err());
+        assert!(validate_room_id("..").is_err());
+        assert!(validate_room_id("550e8400-e29b-41d4-a716-446655440000").is_ok());
+        assert!(validate_room_id("room-123").is_ok());
     }
 }

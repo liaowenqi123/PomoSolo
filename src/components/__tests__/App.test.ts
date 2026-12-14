@@ -321,16 +321,25 @@ describe("App.vue", () => {
     }
   });
 
-  it("专注模式开启后切到正向计时应自动清除专注模式，并允许正常暂停", async () => {
+  it("专注模式开启后切到正向计时：未兑现承诺应触发惩罚（与手动关闭一致）", async () => {
     const wrapper = await mountApp();
     const timer = useTimerStore();
+    const garden = useGardenStore();
+    const punishSpy = vi.spyOn(garden, "punish").mockResolvedValue({
+      hasLoss: false,
+      losses: [],
+      totalMinutes: 0,
+    });
+    const recordFocusSpy = vi.spyOn(garden, "recordFocus").mockResolvedValue(true);
     await toggleFocusMode(wrapper, true);
     const vm = wrapper.vm as unknown as { focusModeEnabled: boolean };
     expect(vm.focusModeEnabled).toBe(true);
 
-    // 切到正向：没有“完成番茄钟”的语义，必须自动退出专注模式
+    // 切到正向：没有“完成番茄钟”的语义，必须退出专注模式；且不能成为免惩罚逃生口
     timer.setAppMode("stopwatch");
-    await wrapper.vm.$nextTick();
+    await flushPromises();
+    expect(punishSpy).toHaveBeenCalled();
+    expect(recordFocusSpy).toHaveBeenCalledWith(false);
     expect(vm.focusModeEnabled).toBe(false);
 
     await wrapper.find(".btn-start").trigger("click");
@@ -489,6 +498,8 @@ describe("App.vue", () => {
   it("运行中应用 AI 计划：应先停止当前计时并真正切到计划模式", async () => {
     const wrapper = await mountApp();
     const timer = useTimerStore();
+    const garden = useGardenStore();
+    const recordFocusSpy = vi.spyOn(garden, "recordFocus").mockResolvedValue(true);
     const aiHelper = wrapper.findComponent({ name: "AIHelper" });
     timer.start();
     expect(timer.phase).toBe("running");
@@ -497,10 +508,12 @@ describe("App.vue", () => {
       { type: "work", minutes: 20, description: "数学" },
       { type: "break", minutes: 5, description: "休息" },
     ]);
-    await wrapper.vm.$nextTick();
+    await flushPromises();
 
     expect(timer.appMode).toBe("plan");
     expect(timer.phase).toBe("ready");
+    // 非专注运行中应用计划 = 放弃当前专注 → 连击清零
+    expect(recordFocusSpy).toHaveBeenCalledWith(false);
     const vm = wrapper.vm as unknown as {
       planRunning: boolean;
       planCurrentIndex: number;
@@ -511,6 +524,41 @@ describe("App.vue", () => {
     expect(vm.planList.map((p) => p.minutes)).toEqual([20, 5]);
     expect(vm.planList[0].note).toBe("数学");
     timer.reset();
+  });
+
+  it("专注模式运行中应用 AI 计划：必须触发惩罚，不能零成本退出专注", async () => {
+    const wrapper = await mountApp();
+    const timer = useTimerStore();
+    const garden = useGardenStore();
+    const punishSpy = vi.spyOn(garden, "punish").mockResolvedValue({
+      hasLoss: false,
+      losses: [],
+      totalMinutes: 0,
+    });
+    const recordFocusSpy = vi.spyOn(garden, "recordFocus").mockResolvedValue(true);
+    const aiHelper = wrapper.findComponent({ name: "AIHelper" });
+    timer.start();
+    await toggleFocusMode(wrapper, true);
+
+    await aiHelper.vm.$emit("apply", [
+      { type: "work", minutes: 20, description: "数学" },
+    ]);
+    await flushPromises();
+
+    expect(punishSpy).toHaveBeenCalled();
+    expect(recordFocusSpy).toHaveBeenCalledWith(false);
+    const vm = wrapper.vm as unknown as {
+      focusModeEnabled: boolean;
+      planRunning: boolean;
+      planList: Array<{ minutes: number }>;
+      showPunishmentResult: boolean;
+    };
+    expect(vm.focusModeEnabled).toBe(false);
+    expect(vm.showPunishmentResult).toBe(true);
+    expect(timer.appMode).toBe("plan");
+    expect(timer.phase).toBe("ready");
+    expect(vm.planRunning).toBe(false);
+    expect(vm.planList.map((p) => p.minutes)).toEqual([20]);
   });
 
   it("计划暂停中应用 AI 计划：应清掉旧计划运行态与旧索引", async () => {

@@ -376,14 +376,19 @@ watch(
 
 // 进入正向计时时，专注模式没有“完成番茄钟”的语义，且正向模式隐藏专注开关；
 // 必须主动退出专注模式，否则会残留成不可暂停/不可关闭的“专注中”状态。
+// 未兑现承诺时切换等同于中断专注（与手动关闭开关一致），不能成为免惩罚逃生口。
 watch(
   () => timer.appMode,
   (mode, prevMode) => {
     if (mode === "stopwatch" && prevMode !== "stopwatch" && focusModeEnabled.value) {
-      focusModeEnabled.value = false;
-      focusSessionDone.value = false;
-      stopGrowTimer();
-      void foregroundStop().catch(() => {});
+      if (focusCommitmentMet()) {
+        focusModeEnabled.value = false;
+        focusSessionDone.value = false;
+        stopGrowTimer();
+        void foregroundStop().catch(() => {});
+      } else {
+        void runPunishment();
+      }
     }
   },
 );
@@ -426,6 +431,11 @@ async function runPunishment(): Promise<void> {
   focusSessionDone.value = false;
 }
 
+/** 本次专注承诺是否已兑现（任意计时项自然完成；含计划项/休息） */
+function focusCommitmentMet(): boolean {
+  return focusSessionDone.value || timer.completionId > focusSessionBaseId.value;
+}
+
 /**
  * 专注模式开关切换
  * - 开启：进入奖惩机制，记录本会话起始 completionId；若计时器正在运行则立即启动成长/检测
@@ -446,7 +456,7 @@ async function onFocusModeToggle(active: boolean): Promise<void> {
     return;
   }
   // 手动关闭
-  if (focusSessionDone.value || timer.completionId > focusSessionBaseId.value) {
+  if (focusCommitmentMet()) {
     // 本会话已完成过番茄钟（专注承诺已兑现）→ 仅关闭开关，不惩罚
     focusModeEnabled.value = false;
     focusSessionDone.value = false;
@@ -468,8 +478,16 @@ function onToggleClick(): void {
   timer.toggle();
 }
 
-/** 重置按钮：专注模式运行中重置 = 中断专注 → 惩罚；计划模式运行中重置 = 停止整个计划 */
-function onResetClick(): void {
+/**
+ * 中断当前计时/计划（“重置”与“应用 AI 计划”共用的统一入口）。
+ *
+ * - 正向计时：reset 会触发统计信号，不走惩罚/连击逻辑；
+ * - 专注模式运行中 / 计划项完成的 1s 间隙：走惩罚；
+ * - 计划运行中：停止计划；
+ * - 普通运行中未完成：连击清零（放弃专注）；
+ * - 最后重置计时器。
+ */
+async function interruptCurrentSession(): Promise<void> {
   // 正向计时：重置即结束本次计时（timer.reset 会触发统计信号），不走惩罚/连击逻辑
   if (timer.appMode === "stopwatch") {
     timer.reset();
@@ -481,7 +499,7 @@ function onResetClick(): void {
     focusModeEnabled.value &&
     (timer.phase === "running" || planGap)
   ) {
-    void runPunishment();
+    await runPunishment();
     return;
   }
   if (timer.appMode === "plan" && planRunning.value) {
@@ -492,6 +510,11 @@ function onResetClick(): void {
     void garden.recordFocus(false);
   }
   timer.reset();
+}
+
+/** 重置按钮：专注模式运行中重置 = 中断专注 → 惩罚；计划模式运行中重置 = 停止整个计划 */
+function onResetClick(): void {
+  void interruptCurrentSession().catch((e) => console.warn("[App] 重置中断失败:", e));
 }
 
 // ===== 前台娱乐检测惩罚（三次警告 → 断掉专注模式）=====
@@ -551,12 +574,14 @@ function onGardenClick() {
 }
 
 // ===== AI 计划应用 =====
-function onApplyAiPlan(plan: AiPlanItem[]): void {
-  // 运行中/暂停中应用新计划：先停止当前计时与旧计划，避免 setAppMode 在 running
-  // 时早退（用户以为已应用但界面还停在旧倒计时/旧计划索引）。
-  stopPlan();
-  if (timer.phase === "running" || timer.phase === "paused") {
-    timer.reset();
+async function onApplyAiPlan(plan: AiPlanItem[]): Promise<void> {
+  // 运行中/暂停中/计划间隙应用新计划 = 中断旧会话，必须走与重置一致的中断语义：
+  // 专注运行中要触发惩罚、普通运行中要清连击，否则会成为零成本退出专注的漏洞；
+  // 同时避免 setAppMode 在 running 时早退（用户以为已应用但界面仍停在旧倒计时）。
+  try {
+    await interruptCurrentSession();
+  } catch (e) {
+    console.warn("[AI] 应用计划前中断当前计时失败:", e);
   }
   // 将 AI 返回的计划写入 planList
   planList.value = plan.map((item) => ({
@@ -1120,7 +1145,8 @@ watch(
   justify-content: center;
   gap: 8px;
   min-height: 0;
-  padding-bottom: 120px;
+  /* 128px：既给播放器留位，也让状态文字与播放器收紧条 24px 热区留出不重叠的间隙 */
+  padding-bottom: 128px;
   transition: padding-bottom 0.15s cubic-bezier(0.5, 0, 0.5, 1) 0s,
     gap 0.15s cubic-bezier(0.5, 0, 0.5, 1) 0s;
 }

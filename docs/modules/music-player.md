@@ -917,8 +917,11 @@ npm run ui:drive -- --recipe desktop-music-panel
 | 标签弹窗 Esc 误关底层音乐库 | Modal 与播放器全局 Esc 同时响应 | 标签弹窗在 document 捕获阶段处理 Esc 并阻止冒泡；播放器在 `tagModalVisible` 时直接返回 |
 | 设置开关无效 | `showShuffleBtn` / `showVolumeBtn` / `showDeviceBtn` 无消费方 | 播放器对应按钮 `v-if` 生效 |
 | 自习室重开不恢复心跳 | `visible` 关闭时清理定时器，重开未重启 | `visible` 变 true 时恢复 `startRefresh`（5s 心跳 / 15s 刷新） |
+| 反向 P2P 慢速传输被 15s 兜底掐断 | `p2pReceive.close()` 改为真关 live 连接后，`setupReverseServe` 的 15s 定时器对所有句柄无条件 close | 记录 `onOpen` 的句柄，15s 兜底只关闭仍在等 offer 的挂起；`await` 读首片后再复检曲目 |
+| 并发分片触发种子顺序校验误杀 | DataChannel 每条消息并发 invoke `updateSeedDownloadChunk`，入锁顺序不可控 | `SettingsPanel` 用 Promise 链按顺序串行落盘；reverse 前 `abort + begin` 重置会话 |
+| `nextSongHint` 在途回包写回旧值 | `musicPeekNext` 在途时模式/集合变化，回包仍写 `forTrack=当前歌` | 增加 `nextHintEpoch`，invalidate 后丢弃旧回包 |
 
-验证：`npm test`（新增 music store / p2p / MusicPlayer / MusicTagModal / StudyRoom 回归）、`npx vue-tsc --noEmit`、`npm run ui:check`、`npm run ui:test`；真实窗口 `ui:drive --recipe desktop-quick` 热区审计从 4 条降到 **0 条**（侧边栏/播放器收起把手改为透明 24px+ 热区，视觉细条不变）。
+验证：`npm test`（新增 music store / p2p / MusicPlayer / MusicTagModal / StudyRoom 回归，含反向兜底只清挂起、在途 hint 丢弃、3s 兜底真实危险场景）、`npx vue-tsc --noEmit`、`npm run ui:check`、`npm run ui:test`（13/13）；真实窗口 `ui:drive --recipe desktop-quick` 热区审计从 4 条降到 **0 条**（侧边栏/播放器收起把手改为透明 24px+ 热区，视觉细条不变，且与 `.status` 不重叠）。
 
 ---
 

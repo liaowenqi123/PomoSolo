@@ -435,9 +435,10 @@ PomoSolo 支持两种 API 模式：
 
 - **更新验签**：Ed25519 主签名 + minisign `trusted comment` / global signature + `file:` 版本绑定；下载/种子/本地安装均要求目标版本 `is_newer(current)`（防降级/重放）。详见 `docs/AUTO_UPDATE_DESIGN.md`。
 - **本地安装包**：保持任意版本覆盖安装语义，但必须从本机 latest.json / 同目录 `.sig` / GitHub 对应 tag latest.json 取得签名并通过版本绑定验签；无签名即拒绝。
-- **种子下载**：分片大小/累计/总片数/index 顺序均设上限；超限即失败并清理临时文件。
+- **种子下载**：分片大小/累计/总片数/index 顺序均设上限；超限即失败并清理临时文件；前端并发分片按顺序串行 invoke；reverse 重试前 abort+begin 重置会话；begin/finish 与 HTTP 下载共享 Beta 门禁。
 - **P2P 信令**：`p2p_signal` 的 payload 不可覆盖 `type` / `id` / `to_user_id`（`ws::build_message` 最后写入保留字段），防止伪造消息类型或改投目标。
-- **残留风险**：验签→启动安装器之间存在本地同用户 TOCTOU；HTTP 下载无大小上限；同步听歌/P2P 的服务器侧权限校验仍在线上服务端（客户端无法单独兜底，见服务器部门待办）；本地安装包整文件读入内存（约 18–40MB）。
+- **数据与边界**：`data.json` / `settings.json` / `garden_data.json` 解析失败时先把原文件备份为 `<file>.corrupt.bak` 再回退默认值；WS 请求发送失败/超时/通道关闭会清理 `pending`；`room_id` 拼 URL 前做路径段编码并拒绝 `.`/`..`；前台 DeepSeek 调用 10s 超时。
+- **残留风险**：验签→启动安装器之间存在本地同用户 TOCTOU；HTTP 下载无大小上限；同步听歌/P2P 的服务器侧权限校验仍在线上服务端（客户端无法单独兜底，见服务器部门待办）；本地安装包整文件读入内存（约 18–40MB）；旧 tag 无 `latest.json`/`.sig` 时本地安装会被拒绝（安全取舍）。
 
 ---
 

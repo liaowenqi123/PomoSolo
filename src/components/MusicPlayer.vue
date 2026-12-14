@@ -1616,11 +1616,11 @@ if (typeof document !== "undefined") {
 }
 
 /* 收起按钮 - 顶部小条（紧贴播放器顶部边缘）
- * 视觉仍是 60×8 细条；按钮本体扩到 76×24、向上伸出 15px 作为透明点击热区
+ * 视觉仍是 60×8 细条；按钮本体扩到 76×24、向上伸出 14px 作为透明点击热区
  * （WCAG 2.5.8 指针目标下限），不遮挡播放器内容行，避免点不中。 */
 .music-collapse-btn {
   position: absolute;
-  top: -16px;
+  top: -14px;
   left: 50%;
   transform: translateX(-50%);
   width: 76px;
@@ -1638,7 +1638,7 @@ if (typeof document !== "undefined") {
 .music-collapse-btn::before {
   content: "";
   position: absolute;
-  top: 15px;
+  top: 13px;
   left: 50%;
   transform: translateX(-50%);
   width: 60px;
@@ -1659,7 +1659,7 @@ if (typeof document !== "undefined") {
 
 .music-collapse-icon {
   position: absolute;
-  top: 15px;
+  top: 13px;
   left: 50%;
   font-size: 6px;
   color: rgba(255, 255, 255, 0.6);

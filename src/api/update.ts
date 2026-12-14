@@ -149,8 +149,9 @@ export async function fetchNotice(version: string): Promise<UpdateNotice | null>
 export async function updateSeedDownloadBegin(
   version: string,
   signature: string,
+  allowBeta = false,
 ): Promise<void> {
-  await invoke("update_seed_download_begin", { version, signature });
+  await invoke("update_seed_download_begin", { version, signature, allowBeta });
 }
 
 /**

@@ -16,10 +16,14 @@
 > - **防降级/重放**：`download_and_install` / `update_seed_download_begin` / `finish_download` /
 >   `finish_seed_install` 均要求目标版本合法且 `is_newer(current)`；未来版本开启 Beta 语义。
 > - **种子分片限制**：单块 ≤ 256KB、累计 ≤ 200MB、总片数 ≤ 4096、`chunk_index` 严格顺序且 total 一致；
->   超限/乱序立即失败并删除临时文件，防恶意种子写满磁盘。
+>   超限/乱序立即失败并删除临时文件，防恶意种子写满磁盘。前端把并发到达的分片按顺序串行 invoke；
+>   reverse 重试前先 `abort + begin` 重置已收片序号，避免第一片被顺序校验拒绝。
+> - **Beta 门禁**：`update_seed_download_begin/finish` 与 HTTP 下载一致，接收 `allowBeta` 并走
+>   `validate_target_version`，P2P 路径不能绕过「未开启 Beta 时拒绝预发布版本」。
 > - **本地安装包**：仍支持任意版本，但执行前必须验签——签名依次取自本机 `installers/latest.json`
 >   （版本匹配）→ 同目录 `<exe>.sig` → GitHub `releases/download/v<version>/latest.json`
->   （校验 version 与 url basename）；命名不符或拿不到签名即拒绝，不再静默执行未签名 exe。
+>   （校验 version 与 url basename；GitHub 取签走系统代理）；命名不符或拿不到签名即拒绝，不再静默执行未签名 exe。
+>   浏览器重复下载产生的 `PomoSolo_<ver>_x64-setup (1).exe` 可正确提取版本，验签仍以 trusted comment 的 file 为准。
 > - **残留风险**：验签→spawn 之间本地同用户 TOCTOU；HTTP 下载尚无大小上限、GitHub 源仍走系统代理；
 >   在线校验依赖对应 tag 发布了 latest.json（旧 tag 需同目录 `.sig`）。
 >

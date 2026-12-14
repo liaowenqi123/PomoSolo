@@ -52,10 +52,7 @@ pub fn read_json_file(path: &Path) -> Result<Value, String> {
         Err(e) => {
             // 数据文件损坏时先尽力保留原始内容（固定 .corrupt.bak，不覆盖已有备份），
             // 避免调用方回退默认值后直接写回把用户数据永久覆盖。
-            let backup = corrupt_backup_path(path);
-            if !backup.exists() {
-                let _ = fs::copy(path, &backup);
-            }
+            let backup = backup_corrupt_file(path);
             Err(format!("{}（损坏文件已备份到 {}）", e, backup.display()))
         }
     }
@@ -66,6 +63,15 @@ fn corrupt_backup_path(path: &Path) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(".corrupt.bak");
     PathBuf::from(os)
+}
+
+/// 尽力备份损坏文件到 `<file>.corrupt.bak`；已存在备份时不覆盖（保留第一次损坏现场）。
+fn backup_corrupt_file(path: &Path) -> PathBuf {
+    let backup = corrupt_backup_path(path);
+    if !backup.exists() {
+        let _ = fs::copy(path, &backup);
+    }
+    backup
 }
 
 /// 写入 JSON 文件
@@ -187,9 +193,15 @@ pub fn read_garden_data_at(path: &Path) -> Result<Value, String> {
             Ok(content) if content.trim().is_empty() => create_default_garden_data(),
             Ok(content) => match serde_json::from_str::<Value>(&content) {
                 Ok(v) if v.is_object() => v,
-                _ => create_default_garden_data(),
+                _ => {
+                    backup_corrupt_file(path);
+                    create_default_garden_data()
+                }
             },
-            Err(_) => create_default_garden_data(),
+            Err(_) => {
+                backup_corrupt_file(path);
+                create_default_garden_data()
+            }
         }
     };
 
@@ -508,5 +520,21 @@ mod tests {
         let original = data.clone();
         ensure_plots_complete(&mut data);
         assert_eq!(data, original, "已完整的 plots 不应被修改");
+    }
+
+    #[test]
+    fn test_read_garden_data_at_backs_up_corrupt_file() {
+        let dir = TempDir::new().expect("创建临时目录失败");
+        let path = dir.path().join("garden_data.json");
+        let original = "{ broken garden, 金币与作物数据 }";
+        std::fs::write(&path, original).expect("写入损坏菜园数据失败");
+
+        let data = read_garden_data_at(&path).expect("损坏时应回退默认数据");
+        assert_eq!(data["coins"], 100);
+        assert_eq!(data["plots"].as_array().unwrap().len(), 12);
+
+        let backup = dir.path().join("garden_data.json.corrupt.bak");
+        assert!(backup.exists(), "菜园子损坏文件也必须备份");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
     }
 }

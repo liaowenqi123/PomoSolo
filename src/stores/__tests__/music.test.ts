@@ -2074,14 +2074,14 @@ describe("useMusicStore", () => {
       return s;
     }
 
-    it("3s 兜底定时器：DJ 在 3s 内切到本地歌后，旧歌不得被抢播回来", async () => {
+    it("3s 兜底定时器：DJ 在 3s 内切到缺失歌（尚未起播）后，旧歌兜底不得抢播", async () => {
       vi.useFakeTimers();
       try {
         const s = useMusicStore();
         s.setSyncEnabled(true);
         s.isDj = false;
         s.djUserId = "dj-1";
-        s.handlePlaylist({ songs: [songObj("old.mp3", "", [], ""), songObj("c.mp3", "", [], "")] });
+        s.handlePlaylist({ songs: [songObj("old.mp3", "", [], "")] });
         s.trackName = "old.mp3";
         s.playing = true;
         musicSyncApi.musicSyncRequestSong.mockResolvedValue(undefined);
@@ -2099,15 +2099,16 @@ describe("useMusicStore", () => {
         await vi.advanceTimersByTimeAsync(0);
         await vi.advanceTimersByTimeAsync(0);
         expect(musicApi.musicPlaySongAt).toHaveBeenCalled();
-        s.handleTrackChange({ name: "b.mp3", duration: 200 });
-        // 1s 后 DJ 切到本地已有 c（听众跟播 c）
+        // 关键：b 尚未真正起播（trackName 仍是 old.mp3）；1s 后 DJ 切到缺失歌 c
+        // （c 还在传输中，trackName 也不会变成 c）。旧代码只判 trackName===songId，
+        // 3s 后会把旧歌 b 抢播回来；新代码靠 lastDjTargetSongId 作废该兜底。
         await vi.advanceTimersByTimeAsync(1000);
         s.handleSyncWsEvent({
           type: "music:sync_state", song_id: "c.mp3", playing: true, position_ms: 0, timestamp_server: base + 2000,
         });
         await vi.advanceTimersByTimeAsync(0);
-        s.handleTrackChange({ name: "c.mp3", duration: 200 });
-        expect(s.trackName).toBe("c.mp3");
+        expect(s.songTransfer.songName).toBe("c.mp3");
+        expect(s.trackName).toBe("old.mp3");
         musicApi.musicPlaySong.mockClear();
         // 越过原 3s 兜底触发点：旧定时器已被取消/作废，不得播放 b
         await vi.advanceTimersByTimeAsync(3200);
@@ -2237,6 +2238,33 @@ describe("useMusicStore", () => {
       expect((musicSyncApi.musicSyncState.mock.calls[1][0] as { nextSongId?: string }).nextSongId).toBeUndefined();
     });
 
+    it("在途 peek 期间切换播放模式：回包必须丢弃，不得把旧 next_song_id 写回缓存", async () => {
+      const s = useMusicStore();
+      s.setSyncEnabled(true);
+      s.isDj = true;
+      s.trackName = "a.mp3";
+      s.playing = true;
+      let resolvePeek: ((v: string) => void) | null = null;
+      musicApi.musicPeekNext.mockImplementation(
+        () => new Promise<string>((resolve) => (resolvePeek = resolve)),
+      );
+      // 第一次广播：peek 挂起
+      const firstBroadcast = s.broadcastSyncState();
+      // 模式变化（shuffle → order）→ invalidate 代数 +1
+      await s.cyclePlayMode();
+      // 旧 peek 此时才回来，携带旧随机结果 b.mp3
+      resolvePeek!("b.mp3");
+      await firstBroadcast;
+      // 旧回包必须被丢弃：本次广播不能带 b.mp3 作为 next_song_id
+      expect((musicSyncApi.musicSyncState.mock.calls[0][0] as { nextSongId?: string }).nextSongId).toBeUndefined();
+
+      // 下一次广播重新 peek（新模式下下一首是当前歌 → 不带提示）
+      musicApi.musicPeekNext.mockResolvedValue("a.mp3");
+      await s.broadcastSyncState();
+      expect(musicApi.musicPeekNext).toHaveBeenCalledTimes(2);
+      expect((musicSyncApi.musicSyncState.mock.calls[1][0] as { nextSongId?: string }).nextSongId).toBeUndefined();
+    });
+
     it("updateSongTag：选已有次要标签时提到首位并保留旧主标签", async () => {
       const s = useMusicStore();
       s.handlePlaylist({
@@ -2303,6 +2331,55 @@ describe("useMusicStore", () => {
       s.handlePlaylist({ songs: [] });
       expect(s.playSet.size).toBe(0);
       expect(s.playSetActive).toBe(false);
+    });
+
+    it("reverse 服务：已建连的慢速传输不被 15s 兜底掐断，未建连的挂起仍会清理", async () => {
+      vi.useFakeTimers();
+      try {
+        const s = useMusicStore();
+        s.trackName = "song-x";
+        musicSyncApi.musicReadSongChunkBin.mockResolvedValue({
+          success: true,
+          total_chunks: 10,
+          chunk_size: 1024,
+          data: [1, 2, 3],
+        });
+        let receiveOpts: (P2PReceiveOpts & { callbacks: { onOpen?: () => void } }) | null = null;
+        const close = vi.fn();
+        p2pApi.p2pReceive.mockImplementation((opts: unknown) => {
+          receiveOpts = opts as P2PReceiveOpts & { callbacks: { onOpen?: () => void } };
+          return { close };
+        });
+
+        s.handleSyncWsEvent({
+          type: "p2p:reverse_transfer_request",
+          from_user_id: "listener-1",
+          song_id: "song-x",
+          parallel: 1,
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(p2pApi.p2pReceive).toHaveBeenCalledTimes(1);
+
+        // 已建连：15s 兜底不能关闭在途传输
+        receiveOpts!.callbacks.onOpen?.();
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect(close).not.toHaveBeenCalled();
+
+        // 另一条一直没收到 offer 的挂起：15s 后必须被清理
+        p2pApi.p2pReceive.mockReturnValue({ close });
+        s.handleSyncWsEvent({
+          type: "p2p:reverse_transfer_request",
+          from_user_id: "listener-2",
+          song_id: "song-x",
+          parallel: 1,
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(p2pApi.p2pReceive).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect(close).toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });

@@ -254,29 +254,49 @@ async function main() {
   });
 
   await check("侧边栏/播放器收起把手点击热区 ≥24px（视觉细条保持原样）", async () => {
-    const sizes = await page.evaluate(() => {
-      const rect = (sel) => {
-        const el = document.querySelector(sel);
-        if (!el) return null;
-        const r = el.getBoundingClientRect();
-        return { w: Math.round(r.width), h: Math.round(r.height) };
-      };
-      return {
-        sidebar: rect(".sidebar-collapse-btn"),
-        music: rect(".music-collapse-btn"),
-      };
-    });
+      const sizes = await page.evaluate(() => {
+        const rect = (sel) => {
+          const el = document.querySelector(sel);
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return {
+            w: Math.round(r.width),
+            h: Math.round(r.height),
+            top: r.top,
+            bottom: r.bottom,
+            left: r.left,
+            right: r.right,
+          };
+        };
+        const music = rect(".music-collapse-btn");
+        const status = rect(".status");
+        const overlaps =
+          !!music &&
+          !!status &&
+          !(
+            music.bottom <= status.top ||
+            music.top >= status.bottom ||
+            music.right <= status.left ||
+            music.left >= status.right
+          );
+        return {
+          sidebar: rect(".sidebar-collapse-btn"),
+          music,
+          overlaps,
+        };
+      });
     assert(sizes.sidebar, "找不到 .sidebar-collapse-btn");
     assert(sizes.music, "找不到 .music-collapse-btn");
     assert(
       sizes.sidebar.w >= 24 && sizes.sidebar.h >= 24,
       `侧边栏收起热区 ${sizes.sidebar.w}×${sizes.sidebar.h}，期望两边 ≥24`,
     );
-    assert(
-      sizes.music.w >= 24 && sizes.music.h >= 24,
-      `播放器收起热区 ${sizes.music.w}×${sizes.music.h}，期望两边 ≥24`,
-    );
-    return `侧边栏 ${sizes.sidebar.w}×${sizes.sidebar.h} / 播放器 ${sizes.music.w}×${sizes.music.h}`;
+      assert(
+        sizes.music.w >= 24 && sizes.music.h >= 24,
+        `播放器收起热区 ${sizes.music.w}×${sizes.music.h}，期望两边 ≥24`,
+      );
+      assert(!sizes.overlaps, "播放器收起热区与 .status 状态文字重叠，可能误触收起");
+      return `侧边栏 ${sizes.sidebar.w}×${sizes.sidebar.h} / 播放器 ${sizes.music.w}×${sizes.music.h}`;
   });
 
   await check("菜园子 3 列网格不被作物内容撑出 400px 窗口", async () => {

@@ -420,6 +420,7 @@ async function handleLocalInstall(): Promise<void> {
 async function trySeedDownload(info: UpdateInfo): Promise<boolean> {
   const { version, signature } = info;
   if (!signature || !version) return false;
+  const allowBeta = local.value.allowBetaUpdates;
   updateChannel.value = "p2p"; // P2P 种子通道（传输快，无暂停按钮）
   let peers: P2PSeedPeer[] = [];
   try {
@@ -437,13 +438,30 @@ async function trySeedDownload(info: UpdateInfo): Promise<boolean> {
     : "正在从在线种子直连下载（P2P）";
 
   return await new Promise<boolean>((resolve) => {
-    // 收片落盘（正常方向 / reverse 反向打洞共用）：Rust 收齐后自动校验签名并启动安装器
-    const onChunk = async (chunk: Uint8Array, index: number, totalChunks: number) => {
-      try {
-        await updateSeedDownloadChunk(Array.from(chunk), index, totalChunks);
-      } catch (e) {
-        throw new Error(`分片落盘失败: ${String(e)}`);
-      }
+    /*
+     * 收片落盘（正常方向 / reverse 共用）。
+     * DataChannel 的每条二进制消息会并发触发 handleBinary，前端必须把 Rust invoke
+     * 串行化：Rust 端校验 chunk_index 严格顺序（防跳号/重放），并发 invoke 不保证
+     * 入锁顺序，chunk1 先于 chunk0 到达会被判乱序并清会话。
+     */
+    let chunkChain: Promise<void> = Promise.resolve();
+    let chunkFailure: Error | null = null;
+    const resetChunkPipeline = (): void => {
+      chunkChain = Promise.resolve();
+      chunkFailure = null;
+    };
+    const onChunk = (chunk: Uint8Array, index: number, totalChunks: number): Promise<void> => {
+      if (chunkFailure) return Promise.reject(chunkFailure);
+      const run = chunkChain.then(async () => {
+        try {
+          await updateSeedDownloadChunk(Array.from(chunk), index, totalChunks);
+        } catch (e) {
+          chunkFailure = new Error(`分片落盘失败: ${String(e)}`);
+          throw chunkFailure;
+        }
+      });
+      chunkChain = run.catch(() => {});
+      return run;
     };
     // 结果只结算一次：reverse 尝试期间正常方向的迟到 onError（等待 offer 超时）
     // 不得再触发 abort/resolve 打断 reverse 下载
@@ -468,8 +486,15 @@ async function trySeedDownload(info: UpdateInfo): Promise<boolean> {
       if (reverseTried || settled) return true;
       reverseTried = true;
       updateStatusText.value = "正常方向打洞不通，尝试反向打洞直连...";
-      void musicSyncReverseRequest(peerId, undefined, version)
-        .then(() => {
+      void (async () => {
+        try {
+          // 正常方向可能已落了部分分片：reverse 会从 index 0 重新发货，必须等旧落盘
+          // 结束并重开会话（abort + begin），否则 Rust 的顺序校验会直接拒绝。
+          await chunkChain.catch(() => {});
+          resetChunkPipeline();
+          await updateSeedDownloadAbort().catch(() => {});
+          await updateSeedDownloadBegin(version, signature, allowBeta);
+          await musicSyncReverseRequest(peerId, undefined, version);
           p2pSend({
             peerId,
             role: "offerer",
@@ -484,15 +509,15 @@ async function trySeedDownload(info: UpdateInfo): Promise<boolean> {
               },
             },
           });
-        })
-        .catch((e) => {
-          console.warn("[Update] reverse 通知种子端失败，回退服务器/GitHub:", e);
+        } catch (e) {
+          console.warn("[Update] reverse 初始化/通知种子端失败，回退服务器/GitHub:", e);
           finish(false);
-        });
+        }
+      })();
       return true;
     };
 
-    void updateSeedDownloadBegin(version, signature)
+    void updateSeedDownloadBegin(version, signature, allowBeta)
       .then(() => {
         // 先挂接收、再通知种子端发 offer（v4.7.7）：种子端收到请求后读片+发 offer 的
         // 耗时可能短于"本机 await seedFetch 返回后再执行下一行 p2pReceive"的间隔——

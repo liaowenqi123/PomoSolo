@@ -228,6 +228,19 @@ describe("api/update", () => {
     expect(invokeMock).toHaveBeenCalledWith("update_seed_download_begin", {
       version: "4.6.0-beta.0",
       signature: "dW50cnVzdGVk...",
+      allowBeta: false,
+    });
+  });
+
+  it("updateSeedDownloadBegin 应透传 allowBeta（Beta 渠道校验）", async () => {
+    invokeMock.mockResolvedValue(undefined);
+
+    await updateSeedDownloadBegin("4.9.0-beta.0", "sig", true);
+
+    expect(invokeMock).toHaveBeenCalledWith("update_seed_download_begin", {
+      version: "4.9.0-beta.0",
+      signature: "sig",
+      allowBeta: true,
     });
   });
 

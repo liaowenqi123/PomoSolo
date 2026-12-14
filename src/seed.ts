@@ -117,6 +117,7 @@ export function serveReverseInstaller(evt: Record<string, unknown>): void {
       if (!first.success || !first.total_chunks || !first.chunk_size) return;
       const totalChunks = first.total_chunks;
       const chunkSize = first.chunk_size;
+      let opened = false;
       const handle = p2pReceive({
         peerId: fromUserId,
         role: "answerer",
@@ -130,6 +131,10 @@ export function serveReverseInstaller(evt: Record<string, unknown>): void {
           return new Uint8Array(res.data);
         },
         callbacks: {
+          // 已建连后不能再用 12s 兜底关闭：慢速传 18MB 安装包会超过 12s
+          onOpen: () => {
+            opened = true;
+          },
           onComplete: (stats) => {
             console.log(
               `[Seed] 已通过 reverse 分享安装包 ${version}（${(stats.speedBps / 1048576).toFixed(1)} MB/s）`,
@@ -140,8 +145,10 @@ export function serveReverseInstaller(evt: Record<string, unknown>): void {
           },
         },
       });
-      // 兜底：offer 一直不来则关闭挂起（防残留）
-      window.setTimeout(() => handle.close(), 12_000);
+      // 兜底：offer 一直不来则关闭挂起（防残留）；已建连的在途传输交给完成/错误回调
+      window.setTimeout(() => {
+        if (!opened) handle.close();
+      }, 12_000);
     } catch (e) {
       console.warn("[Seed] reverse 响应失败:", e);
     }

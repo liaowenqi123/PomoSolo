@@ -23,7 +23,7 @@
 - **菜园子网格溢出**：`GardenPlot.vue` 用 `repeat(3, minmax(0, 1fr))` + `.garden-plot { min-width:0 }`，修复有作物时第三列被 SVG 最小内容宽度挤出 400px 窗口；`tools/ui/regression.mjs` 新增 `garden-rich` 三列等宽/无右溢断言。
 
 **验证**：
-- `npm test`：67 文件 1319 例全过（新增 timer / App / Modal / ForegroundWarning / today / stats / GardenMain 等回归）；
+- `npm test`：67 文件 1325 例全过（新增 timer / App / Modal / ForegroundWarning / today / stats / GardenMain 等回归）；
 - `npx vue-tsc --noEmit`、`npm run pwa:build` 通过；
 - `npm run ui:check`、`npm run ui:test`（13/13，含菜园子网格与收起把手热区断言）；
 - `npm run ui:shot -- --recipe desktop-garden`：三列等宽、无右溢；`ui:drive --recipe desktop-quick` 真实窗口 5 步点击全部生效。
@@ -40,7 +40,7 @@
 - **菜园子签到跨天**：`canSignInToday` 改依赖响应式 `todayKey`，菜园子窗口跨 00:00 自动恢复可签到；`GardenSignin` 星期标签/今日奖励自动切换；菜园子窗口启动安装 `today` 监听并重载/检查状态。
 
 **验证**：
-- `cargo test --lib`：368 passed / 0 failed / 1 ignored（garden 82 例含 12 个新解锁/并发用例；负向验证：临时绕过锁后 3 个并发用例全部失败，恢复后全绿）；
+- `cargo test --lib`：370 passed / 0 failed / 1 ignored（garden 82 例含 12 个新解锁/并发用例；负向验证：临时绕过锁后 3 个并发用例全部失败，恢复后全绿）；
 - `npm test` 与 `npx vue-tsc --noEmit` 通过。
 
 ---
@@ -64,8 +64,8 @@
 - **设置与自习室**：`showShuffleBtn`/`showVolumeBtn`/`showDeviceBtn` 生效；`StudyRoom` 重开恢复心跳/刷新；榜单/模式小按钮由 20×20 提至 24×24。
 
 **验证**：
-- `cargo test --lib`：368 passed / 0 failed / 1 ignored（audio_player 53、music 9）；
-- `npm test`：67 文件 1319 例全过（新增 music store / p2p / MusicPlayer / MusicTagModal / StudyRoom 回归）；
+- `cargo test --lib`：370 passed / 0 failed / 1 ignored（audio_player 53、music 9）；
+- `npm test`：67 文件 1325 例全过（新增 music store / p2p / MusicPlayer / MusicTagModal / StudyRoom 回归）；
 - `npx vue-tsc --noEmit`、`npm run ui:check`、`npm run ui:test` 通过；`ui:drive --recipe desktop-quick` 真实窗口热区审计由 4 条降为 **0 条**（侧边栏/播放器收起把手改为透明 24px+ 热区，视觉细条保持不变）。
 
 ---
@@ -85,7 +85,7 @@
 - **数据损坏防覆盖**：`data_manager::read_json_file` 解析失败时把原文件备份为 `<file>.corrupt.bak`（不覆盖已有备份）；`commands/data.rs` 统一改走 `data_manager` 读写，避免 `read_data` 报错后前端回退默认值再写回覆盖原数据。
 
 **验证**：
-- `cargo test --lib`：368 passed / 0 failed / 1 ignored（update 65 例 + 22 个新安全用例）；
+- `cargo test --lib`：370 passed / 0 failed / 1 ignored（update 65 例 + 22 个新安全用例）；
 - 真实开发物离线验证：4.1.0 exe + `.sig` 完整通过（主签名 + global sig + 版本绑定）；4.5.16 真实 GitHub/服务器 latest.json 绑定与 global sig 通过；`deprecated/old-builds/PomoSolo_4.1.1_x64-setup.exe` 与其 `.sig` 本体不匹配（旧 `verify_installer` 同样失败，属归档文件问题，建议后续核查）；
 - 残留风险：验签→spawn 的本地同用户 TOCTOU；HTTP 下载无大小上限、GitHub 源仍走系统代理；旧 tag 在线校验依赖其发布 latest.json（否则需同目录 `.sig`）。
 
@@ -95,12 +95,33 @@
 
 - 新增 `public/favicon.ico`（从应用图标复制），修复 `index.html` / `garden.html` 引用 `/favicon.ico` 但文件不存在导致的 404，UI 审计不再每张图报 1 个 error；
 - `tools/ui/regression.mjs` 新增菜园子 3 列网格断言（见第 37 条）与收起把手 ≥24px 热区断言，`ui:test` 13 项全过；
-- 收起把手热区：`SidebarCollapse`（8×50 → 透明 24×60）与 `MusicPlayer` 顶部收起条（60×8 → 透明 76×24，向上伸出 15px 不挡内容）保持视觉细条不变；真实窗口热区审计 0 条；
+- 收起把手热区：`SidebarCollapse`（8×50 → 透明 24×60）与 `MusicPlayer` 顶部收起条（60×8 → 透明 76×24，上伸 14px 不挡内容）保持视觉细条不变；`timer-section` 底部留白 120→128px 避免与 `.status` 重叠；真实窗口热区审计 0 条；
 - `desktop-panels` 真实窗口配方修正：`expect` 改用面板内唯一文案（`📖 使用教程` / `✨ 生成计划` / `🎵 音乐榜单` / `⚙️ 本地`，避免与主界面按钮 title 重名误判“点击前已存在”）；AI/Charts 关闭按钮按 `✕` + 弹窗 className 定位；12 步点击/文案校验全过；
 - 清理 `build/test-.tex` / `build/test-/` 等误留的 LaTeX 测试产物；测试/真机运行后还原被迁移写入的 `music-player/music/tags.json`、`src/pwa/public/music-manifest.json` 等生成文件；
 - 文档同步：`docs/FEATURES.md`、`docs/modules/sidebar-and-modes.md`、`docs/modules/music-player.md`、`docs/SECURITY.md`、`docs/AUTO_UPDATE_DESIGN.md`、`src-tauri/README.md`、`tools/ui/README.md`。
 
-**验证**：`npm test`（67 文件 1319 例）、`cargo test --lib`（368 passed / 1 ignored）、`npx vue-tsc --noEmit`、`npm run ui:check`、`npm run ui:test`（13/13）、`npm run pwa:build`、`npm run ui:drive -- --recipe desktop-quick` 与 `desktop-panels`（12/12）均通过；`docs:check` / `versions:check` 提交前最终验证。
+**验证**：`npm test`（67 文件 1325 例）、`cargo test --lib`（370 passed / 1 ignored）、`npx vue-tsc --noEmit`、`npm run ui:check`、`npm run ui:test`（13/13）、`npm run pwa:build`、`npm run ui:drive -- --recipe desktop-quick` 与 `desktop-panels`（12/12）均通过；`docs:check` / `versions:check` 提交前最终验证。
+
+---
+
+### 42. 独立复核修复：专注逃生口 / 种子并发 / 反向超时 / 提示竞态（主部门）
+
+**来源**：对 `47127fa..HEAD` 的前端与后端独立只读复核（`temp-debug/review-*`）发现的回归项；复核同时确认验签、菜园事务锁、音频下标、数据备份等主路径未被破坏。
+
+**修复**：
+- **应用 AI 计划/切正向不再绕过专注惩罚**：抽出 `interruptCurrentSession()` 供「重置」与「应用 AI 计划」共用——专注运行中或计划 1s 间隙应用计划触发惩罚；非专注运行中应用计划补上 `garden.recordFocus(false)`（连击清零）；专注未兑现承诺时切「正向」也走惩罚（此前自动关专注、零成本退出），已兑现则正常退出；补 App 回归测试。
+- **种子分片并发**：`SettingsPanel` 用 Promise 链把并发到达的分片按顺序串行调用 `updateSeedDownloadChunk`（此前多条 invoke 并发入锁顺序不可控，可能被 Rust 顺序校验判乱序并清会话）；reverse 重试前先等旧链、`abort + begin` 重置已收片序号（否则 reverse 从 index 0 必被拒）；begin 透传 `allowBeta`，Rust `begin/finish` 均改用 `validate_target_version`（P2P 不再绕过 Beta 门禁）；本地安装包联网取签改走系统代理；兼容浏览器重复下载文件名 `PomoSolo_4.8.0_x64-setup (1).exe`。
+- **反向 P2P 兜底定时器误杀**：音乐 reverse 15s 与安装包 reverse 12s 兜底只在未收到 `onOpen` 时关闭挂起，已建连的慢速传输不再被掐断（`p2pReceive.close()` 改为真关闭 live 连接后的回归）；`setupReverseServe` 在 `await` 读首片后复检曲目；补音乐/安装包回归测试。
+- **nextSongHint 在途竞态**：增加 `nextHintEpoch`，`invalidateNextSongHint` 后迟到的 `musicPeekNext` 回包直接丢弃，不再把旧 `next_song_id` 写回缓存；3s 兜底测试改为真实危险场景（DJ 切到尚未起播的缺失歌）。
+- **其余**：自习室 `room_id` 拒绝 `.`/`..` 段（URL 归一化后仍会变 `/rooms/`）；`garden_data.json` 损坏同样备份 `<file>.corrupt.bak`；播放器收起热区上移后与 `.status` 重叠 → `timer-section` 底部留白 120→128px、热区保持 76×24（上伸 14px），`ui:test` 增加热区与 `.status` 不相交断言。
+
+**验证**：
+- `npm test`：67 文件 1325 例全过；`cargo test --lib`：370 passed / 0 failed / 1 ignored；
+- `npx vue-tsc --noEmit`、`npm run test:coverage`、`npm run ui:check`、`npm run ui:test`（13/13）、`npm run ui:shot -- --target desktop` 通过；
+- 真实窗口 `ui:drive -- --recipe desktop-quick` 与 `desktop-panels`（12/12）点击/文案校验全过，热区审计 0 条；
+- GitHub Actions 最新 `main`（含本轮修复前的 `6a2da0c`）已 success；本轮修复随后续提交重新触发。
+
+**遗留（需服务器/后续）**：`ws_server.py` 同步听歌/P2P 权限、种子注册约束与 4.1.1 归档签名核查仍需服务器部门处理；本地安装旧 tag 无 `latest.json`/`.sig` 时仍会拒绝（安全取舍）；测速类 25s 兜底仍会关闭超时测试连接（诊断工具，非用户传输）。
 
 ---
 

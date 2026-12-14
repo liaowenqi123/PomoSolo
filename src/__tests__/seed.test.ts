@@ -18,6 +18,7 @@ vi.mock("@/api/update", () => updateApi);
 
 const p2pApi = vi.hoisted(() => ({
   p2pSend: vi.fn<any>(() => ({ close: vi.fn() })),
+  p2pReceive: vi.fn<any>(() => ({ close: vi.fn() })),
 }));
 
 vi.mock("@/p2p", () => p2pApi);
@@ -28,6 +29,7 @@ import {
   isSeeding,
   seedFileName,
   serveInstaller,
+  serveReverseInstaller,
 } from "../seed";
 
 describe("seed（Phase 2 种子管理器）", () => {
@@ -36,6 +38,8 @@ describe("seed（Phase 2 种子管理器）", () => {
     for (const fn of Object.values(seedApi)) fn.mockReset();
     for (const fn of Object.values(updateApi)) fn.mockReset();
     p2pApi.p2pSend.mockReset();
+    p2pApi.p2pReceive.mockReset();
+    p2pApi.p2pReceive.mockReturnValue({ close: vi.fn() });
     seedApi.seedRegister.mockResolvedValue(undefined);
     seedApi.seedHeartbeat.mockResolvedValue(undefined);
     seedApi.seedUnregister.mockResolvedValue(undefined);
@@ -187,5 +191,38 @@ describe("seed（Phase 2 种子管理器）", () => {
     await Promise.resolve();
 
     expect(p2pApi.p2pSend).not.toHaveBeenCalled();
+  });
+
+  it("serveReverseInstaller：已建连的慢速分享不被 12s 兜底关闭，未建连挂起仍清理", async () => {
+    updateApi.updateSeedReadChunk.mockResolvedValue({
+      success: true,
+      total_chunks: 3,
+      chunk_size: 256 * 1024,
+      data: [1, 2, 3],
+    });
+    let receiveOpts: { callbacks?: { onOpen?: () => void } } | null = null;
+    const close = vi.fn();
+    p2pApi.p2pReceive.mockImplementation((opts: unknown) => {
+      receiveOpts = opts as { callbacks?: { onOpen?: () => void } };
+      return { close };
+    });
+
+    serveReverseInstaller({ from_user_id: "peer-123", version: "4.8.0" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(p2pApi.p2pReceive).toHaveBeenCalledTimes(1);
+
+    // 已建连：12s 兜底不能关闭在途传输
+    receiveOpts!.callbacks?.onOpen?.();
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(close).not.toHaveBeenCalled();
+
+    // 一直没收到 offer：12s 后清理挂起
+    serveReverseInstaller({ from_user_id: "peer-456", version: "4.8.0" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(p2pApi.p2pReceive).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(close).toHaveBeenCalled();
   });
 });
