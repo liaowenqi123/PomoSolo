@@ -243,25 +243,38 @@ pub async fn request(
         pend.insert(id.clone(), tx);
     }
 
-    // 发送
-    {
+    // 发送；失败时清掉 pending，避免等待表泄漏（否则该 id 永远留在 map 里）
+    let send_result = {
         let mut guard = state.write.lock().await;
-        let write = guard
-            .as_mut()
-            .ok_or_else(|| "WebSocket 未连接".to_string())?;
-        let text = serde_json::Value::Object(msg).to_string();
-        write
-            .inner
-            .send(Message::Text(text.into()))
-            .await
-            .map_err(|e| format!("WebSocket 发送失败: {}", e))?;
+        match guard.as_mut() {
+            Some(write) => {
+                let text = serde_json::Value::Object(msg).to_string();
+                write
+                    .inner
+                    .send(Message::Text(text.into()))
+                    .await
+                    .map_err(|e| format!("WebSocket 发送失败: {}", e))
+            }
+            None => Err("WebSocket 未连接".to_string()),
+        }
+    };
+    if let Err(e) = send_result {
+        state.pending.lock().await.remove(&id);
+        return Err(e);
     }
 
     // 等待响应（15s 超时）
-    tokio::time::timeout(std::time::Duration::from_secs(15), rx)
-        .await
-        .map_err(|_| "WebSocket 请求超时".to_string())?
-        .map_err(|_| "WebSocket 响应通道关闭".to_string())
+    match tokio::time::timeout(std::time::Duration::from_secs(15), rx).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(_)) => {
+            state.pending.lock().await.remove(&id);
+            Err("WebSocket 响应通道关闭".to_string())
+        }
+        Err(_) => {
+            state.pending.lock().await.remove(&id);
+            Err("WebSocket 请求超时".to_string())
+        }
+    }
 }
 
 /// 发送事件（fire-and-forget，不等待响应）

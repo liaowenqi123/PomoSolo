@@ -123,6 +123,19 @@ pub fn build_ranking(entries: &[Value]) -> Vec<StudyRoomRankingEntry> {
         .collect()
 }
 
+/// 对 URL 路径段做百分号编码（房间 id 可能来自用户输入/服务器，防止 ../ 或 ?/# 注入路径）。
+fn encode_path_segment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
 // ============ Tauri commands ============
 
 /// 获取活跃的自习室列表（REST GET /api/v1/rooms）
@@ -236,7 +249,7 @@ pub async fn study_room_get_detail(
 ) -> Result<StudyRoom, String> {
     let token = require_token(&state).await?;
 
-    let path = format!("/api/v1/rooms/{}", room_id);
+    let path = format!("/api/v1/rooms/{}", encode_path_segment(&room_id));
     let (status, body) = match server_api::get(&path, Some(&token)).await {
         Ok(r) => r,
         Err(e) => return Err(e),
@@ -257,7 +270,7 @@ pub async fn study_room_delete(
 ) -> Result<bool, String> {
     let token = require_token(&state).await?;
 
-    let path = format!("/api/v1/rooms/{}", room_id);
+    let path = format!("/api/v1/rooms/{}", encode_path_segment(&room_id));
     let (status, resp_body) = match server_api::delete(&path, Some(&token)).await {
         Ok(r) => r,
         Err(e) => return Err(format!("删除自习室失败: {}", e)),
@@ -303,7 +316,7 @@ pub async fn study_room_update(
         return Err("没有需要更新的字段".to_string());
     }
 
-    let path = format!("/api/v1/rooms/{}", room_id);
+    let path = format!("/api/v1/rooms/{}", encode_path_segment(&room_id));
     let (status, resp_body) =
         match server_api::put(&path, &serde_json::Value::Object(body), Some(&token)).await {
             Ok(r) => r,
@@ -329,7 +342,10 @@ pub async fn study_room_get_ranking(
 ) -> Result<Vec<StudyRoomRankingEntry>, String> {
     let token = require_token(&state).await?;
 
-    let path = format!("/api/v1/rooms/{}/leaderboard?period=today", room_id);
+    let path = format!(
+        "/api/v1/rooms/{}/leaderboard?period=today",
+        encode_path_segment(&room_id)
+    );
     let (status, body) = match server_api::get(&path, Some(&token)).await {
         Ok(r) => r,
         Err(e) => return Err(e),
@@ -533,5 +549,19 @@ mod tests {
         let json = serde_json::to_string(&entry).expect("序列化应成功");
         assert!(json.contains("\"todayMinutes\""));
         assert!(!json.contains("today_minutes"));
+    }
+
+    #[test]
+    fn test_encode_path_segment_blocks_path_and_query_injection() {
+        // UUID/普通 id 保持原样
+        assert_eq!(
+            encode_path_segment("550e8400-e29b-41d4-a716-446655440000"),
+            "550e8400-e29b-41d4-a716-446655440000"
+        );
+        // ../ 与 ?/# 不能穿透/截断 URL 路径
+        assert_eq!(encode_path_segment("../admin"), "..%2Fadmin");
+        assert_eq!(encode_path_segment("a?x=1#y"), "a%3Fx%3D1%23y");
+        // 中文按 UTF-8 字节编码
+        assert_eq!(encode_path_segment("房间"), "%E6%88%BF%E9%97%B4");
     }
 }

@@ -344,7 +344,11 @@ pub async fn move_blacklist_to_whitelist(state: &DetectionState, keyword: &str) 
 
 /// DeepSeek API 娱乐性判断
 async fn check_is_entertainment(api_key: &str, window_title: &str) -> AiOutcome {
-    let client = reqwest::Client::new();
+    // 必须带超时：DeepSeek 无响应时检测循环不能无限挂起（否则后续前台检测全部停摆）
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
 
     let prompt = format!(
         "你是一个前台窗口检测助手。判断以下窗口标题是否属于娱乐应用（游戏、视频、音乐、直播、社交媒体）。\n\
