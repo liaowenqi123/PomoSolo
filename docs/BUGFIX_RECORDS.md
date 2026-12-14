@@ -66,7 +66,7 @@
 **验证**：
 - `cargo test --lib`：366 passed / 0 failed / 1 ignored（audio_player 53、music 9）；
 - `npm test`：67 文件 1319 例全过（新增 music store / p2p / MusicPlayer / MusicTagModal / StudyRoom 回归）；
-- `npx vue-tsc --noEmit`、`npm run ui:check`、`npm run ui:test` 通过；`ui:drive --recipe desktop-quick` 真实窗口小热区由 4 条降为 2 条（剩余为侧边栏/播放器收起把手）。
+- `npx vue-tsc --noEmit`、`npm run ui:check`、`npm run ui:test` 通过；`ui:drive --recipe desktop-quick` 真实窗口热区审计由 4 条降为 **0 条**（侧边栏/播放器收起把手改为透明 24px+ 热区，视觉细条保持不变）。
 
 ---
 
@@ -93,6 +93,7 @@
 
 - 新增 `public/favicon.ico`（从应用图标复制），修复 `index.html` / `garden.html` 引用 `/favicon.ico` 但文件不存在导致的 404，UI 审计不再每张图报 1 个 error；
 - `tools/ui/regression.mjs` 新增菜园子 3 列网格断言（见第 37 条），`ui:test` 12 项全过；
+- 收起把手热区：`SidebarCollapse`（8×50 → 透明 24×60）与 `MusicPlayer` 顶部收起条（60×8 → 透明 76×24，向上伸出 15px 不挡内容）保持视觉细条不变；真实窗口热区审计 0 条；
 - 清理 `build/test-.tex` / `build/test-/` 等误留的 LaTeX 测试产物；测试/真机运行后还原被迁移写入的 `music-player/music/tags.json`、`src/pwa/public/music-manifest.json` 等生成文件；
 - 文档同步：`docs/FEATURES.md`、`docs/modules/sidebar-and-modes.md`、`docs/modules/music-player.md`、`docs/SECURITY.md`、`docs/AUTO_UPDATE_DESIGN.md`、`src-tauri/README.md`、`tools/ui/README.md`。
 

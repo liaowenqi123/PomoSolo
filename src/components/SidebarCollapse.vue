@@ -31,39 +31,61 @@ const emit = defineEmits<{
   left: 160px;
   top: 50%;
   transform: translateY(-50%);
+  /* 视觉上仍是 8×50 的细条，但点击热区扩到 24×60（WCAG 2.5.8 指针目标下限）。
+     透明按钮 + ::before 画细条，避免细条本身成为难以命中的目标。 */
+  width: 24px;
+  height: 60px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  transition: left 0.3s cubic-bezier(0.4, 0, 0.2, 1),
+              width 0.2s ease;
+  z-index: var(--z-sidebar-btn);
+}
+
+.sidebar-collapse-btn::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 5px;
   width: 8px;
   height: 50px;
   background: rgba(255, 255, 255, 0.15);
   border: 1px solid rgba(255, 255, 255, 0.2);
   border-left: none;
   border-radius: 0 6px 6px 0;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: left 0.3s cubic-bezier(0.4, 0, 0.2, 1),
-              background 0.2s ease,
+  transition: background 0.2s ease,
               width 0.2s ease,
               height 0.2s ease,
-              border-color 0.2s ease;
-  z-index: var(--z-sidebar-btn);
+              top 0.2s ease,
+              border-radius 0.2s ease;
 }
 
-.sidebar-collapse-btn:hover {
+.sidebar-collapse-btn:hover::before {
   background: rgba(255, 255, 255, 0.25);
   width: 10px;
   height: 60px;
+  top: 0;
   border-radius: 0 8px 8px 0;
 }
 
 /* 收起状态：按钮移到窗口最左边，左边变成可见边界，因此补上 border-left */
 .sidebar-collapse-btn.collapsed {
   left: 0;
+}
+
+.sidebar-collapse-btn.collapsed::before {
   border-left: 1px solid rgba(255, 255, 255, 0.2);
   border-radius: 0 6px 6px 0;
 }
 
 .sidebar-collapse-icon {
+  position: relative;
+  left: 0;
   font-size: 8px;
   color: rgba(255, 255, 255, 0.6);
   transition: transform 0.3s ease;

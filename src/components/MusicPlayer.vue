@@ -1615,10 +1615,30 @@ if (typeof document !== "undefined") {
   transform: translateX(-50%);
 }
 
-/* 收起按钮 - 顶部小条（紧贴播放器顶部边缘） */
+/* 收起按钮 - 顶部小条（紧贴播放器顶部边缘）
+ * 视觉仍是 60×8 细条；按钮本体扩到 76×24、向上伸出 15px 作为透明点击热区
+ * （WCAG 2.5.8 指针目标下限），不遮挡播放器内容行，避免点不中。 */
 .music-collapse-btn {
   position: absolute;
-  top: -1px;
+  top: -16px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 76px;
+  height: 24px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: var(--z-sidebar-btn);
+}
+
+.music-collapse-btn::before {
+  content: "";
+  position: absolute;
+  top: 15px;
   left: 50%;
   transform: translateX(-50%);
   width: 60px;
@@ -1627,15 +1647,10 @@ if (typeof document !== "undefined") {
   border: 1px solid rgba(255, 255, 255, 0.2);
   border-top: none;
   border-radius: 0 0 6px 6px;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
   transition: all 0.2s ease;
-  z-index: var(--z-sidebar-btn);
 }
 
-.music-collapse-btn:hover {
+.music-collapse-btn:hover::before {
   background: rgba(255, 255, 255, 0.25);
   width: 70px;
   height: 10px;
@@ -1643,15 +1658,18 @@ if (typeof document !== "undefined") {
 }
 
 .music-collapse-icon {
+  position: absolute;
+  top: 15px;
+  left: 50%;
   font-size: 6px;
   color: rgba(255, 255, 255, 0.6);
   transition: transform 0.45s cubic-bezier(0.5, 0, 0.5, 1);
-  transform: rotate(0deg);  /* 展开状态：▼向下 */
+  transform: translateX(-50%) rotate(0deg);  /* 展开状态：▼向下 */
 }
 
 /* 收起状态：图标翻转 ▲向上 */
 .music-player.collapsed .music-collapse-icon {
-  transform: rotate(180deg);
+  transform: translateX(-50%) rotate(180deg);
 }
 
 /* ============ 收起状态：律动条 + 曲名（绝对定位，opacity 过渡） ============ */

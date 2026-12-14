@@ -918,7 +918,7 @@ npm run ui:drive -- --recipe desktop-music-panel
 | 设置开关无效 | `showShuffleBtn` / `showVolumeBtn` / `showDeviceBtn` 无消费方 | 播放器对应按钮 `v-if` 生效 |
 | 自习室重开不恢复心跳 | `visible` 关闭时清理定时器，重开未重启 | `visible` 变 true 时恢复 `startRefresh`（5s 心跳 / 15s 刷新） |
 
-验证：`npm test`（新增 music store / p2p / MusicPlayer / MusicTagModal / StudyRoom 回归）、`npx vue-tsc --noEmit`、`npm run ui:check`、`npm run ui:test`；真实窗口 `ui:drive --recipe desktop-quick` 小热区从 4 条降到 2 条（剩余为侧边栏/播放器收起把手）。
+验证：`npm test`（新增 music store / p2p / MusicPlayer / MusicTagModal / StudyRoom 回归）、`npx vue-tsc --noEmit`、`npm run ui:check`、`npm run ui:test`；真实窗口 `ui:drive --recipe desktop-quick` 热区审计从 4 条降到 **0 条**（侧边栏/播放器收起把手改为透明 24px+ 热区，视觉细条不变）。
 
 ---
 
