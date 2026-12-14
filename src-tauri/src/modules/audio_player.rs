@@ -125,8 +125,11 @@ pub struct AudioPlayer {
     current_device_id: Option<usize>,
     initialized: bool,
 
-    // seek 偏移：用 skip_duration 跳过前 N 秒后，rodio 的 Sink::get_pos() 从 0
-    // 重新计时（基于挂钟），因此真实播放位置 = position_offset + get_pos()。
+    // seek 偏移 / 待播起始位置：
+    // - sink 存在时：用 skip_duration 跳过前 N 秒后，rodio 的 Sink::get_pos() 从 0
+    //   重新计时（基于挂钟），因此真实播放位置 = position_offset + get_pos()。
+    // - sink 不存在时（首次播放前 / 暂停切设备后）：记录待播起始位置，
+    //   下一次 play_song 从这里起播；此时 seek 只改它，不创建 sink / 不出声。
     position_offset: u64,
 }
 
@@ -204,12 +207,7 @@ impl AudioPlayer {
         if let Some(ref song) = first_song {
             self.track_name = song.clone();
             self.duration = self.get_song_duration(song);
-            self.current_song_index = self
-                .playlist
-                .iter()
-                .position(|s| s == song)
-                .map(|i| i as i32)
-                .unwrap_or(-1);
+            self.sync_current_song_index();
         }
 
         self.playing = true;
@@ -252,6 +250,7 @@ impl AudioPlayer {
 
         if new_files.is_empty() {
             self.playlist.clear();
+            self.current_song_index = -1;
             return (false, false);
         }
 
@@ -263,12 +262,7 @@ impl AudioPlayer {
 
         self.playlist = new_files;
         if current_exists {
-            self.current_song_index = self
-                .playlist
-                .iter()
-                .position(|s| s == &self.track_name)
-                .map(|i| i as i32)
-                .unwrap_or(-1);
+            self.sync_current_song_index();
         } else {
             self.current_song_index = -1;
         }
@@ -276,12 +270,32 @@ impl AudioPlayer {
         (true, current_exists)
     }
 
+    /// 安全解析歌曲名 → 音乐目录内的文件路径（路径穿越防护）。
+    ///
+    /// 歌曲名只允许是 `music_dir` 下的**单层文件名**（校验规则见
+    /// [`is_safe_song_file_name`]）：拒绝空、`.`、`..`、路径分隔符 `/` `\`、
+    /// 绝对路径/盘符前缀（如 `C:x`）、Windows 非法字符与元数据文件 `tags.json`。
+    /// 中文、空格、括号、`-` 等合法文件名原样通过。
+    ///
+    /// 所有按歌曲名读/删文件的入口（`play_song` / `get_song_duration` /
+    /// `delete_song`）统一走这里，避免 `music_dir.join(name)` 被 `../` 或
+    /// 绝对路径带出音乐目录。
+    fn resolve_song_path(&self, song_name: &str) -> Result<PathBuf, String> {
+        if !is_safe_song_file_name(song_name) {
+            return Err("invalid_song_name".to_string());
+        }
+        Ok(self.music_dir.join(song_name))
+    }
+
     /// 获取歌曲时长（秒）
     ///
     /// 用 rodio::Decoder 解码后取 total_duration（与原 Python 实现一致）。
     /// 分片 MP4（fMP4）等无 duration 信息的文件返回 0 时，回退到全文件解码计数估算。
     fn get_song_duration(&self, name: &str) -> u64 {
-        let path = self.music_dir.join(name);
+        // 非法歌曲名直接返回 0，不访问 music_dir 之外的任何路径
+        let Ok(path) = self.resolve_song_path(name) else {
+            return 0;
+        };
         match fs::File::open(&path) {
             Ok(file) => {
                 let source = Decoder::try_from(file);
@@ -330,7 +344,8 @@ impl AudioPlayer {
     /// - Decoder 流式解码（不一次性加载到内存）
     /// - seek 通过 skip_duration 跳过前 N 秒样本（解码丢弃，稳定无电流声）
     pub fn play_song(&mut self, name: &str, start_position: f64) -> Result<(), String> {
-        let path = self.music_dir.join(name);
+        // 统一安全解析：拒绝路径穿越/绝对路径/元数据文件
+        let path = self.resolve_song_path(name)?;
         if !path.exists() {
             return Err("song_missing".to_string());
         }
@@ -379,6 +394,7 @@ impl AudioPlayer {
         self.duration = duration;
         self.playing = true;
         self.paused = false;
+        self.sync_current_song_index();
 
         // v4.12：当前歌开始播 → 立刻预摇下一首。
         // Shuffle 模式下这一步让"下一首"从"切换那一刻才知道"变成"现在就确定"，
@@ -401,11 +417,12 @@ impl AudioPlayer {
     /// 返回 true 表示首次播放（刚加载歌曲），false 表示暂停/恢复。
     pub fn toggle_play(&mut self) -> Result<bool, String> {
         if self.sink.is_none() {
-            // 首次播放：加载当前歌曲
+            // 首次播放：加载当前歌曲；若此前 seek 过，从待播位置起播（见 seek）
             if self.track_name.is_empty() {
                 return Err("没有可播放的歌曲".to_string());
             }
-            self.play_song(&self.track_name.clone(), 0.0)?;
+            let start = self.position_offset as f64;
+            self.play_song(&self.track_name.clone(), start)?;
             return Ok(true);
         }
 
@@ -423,8 +440,14 @@ impl AudioPlayer {
 
     /// 跳转到指定位置
     ///
-    /// 优先用 rodio 原生 `Sink::try_seek`：不重建 sink，无音频重叠、get_pos 连续。
-    /// try_seek 不支持时 fallback 到重建 sink + skip_duration。
+    /// - sink 已存在：优先 rodio 原生 `Sink::try_seek`（不重建 sink、无音频重叠、
+    ///   get_pos 连续）；try_seek 不支持时 fallback 到重建 sink + skip_duration，
+    ///   重建后保持原暂停态（暂停中 seek 不偷播）。
+    /// - sink 不存在（首次播放前 / 暂停切设备后）：**只记录待播起始位置**
+    ///   （`position_offset`），不创建 sink、不真正出声；之后 `toggle_play`
+    ///   首次播放从该位置起播。旧实现会回退 `play_song` + `sink.play()` 偷偷起播，
+    ///   而命令层只发 `music-progress` 不发 `music-play-state`，导致音频在播、
+    ///   UI 仍显示暂停。
     pub fn seek(&mut self, seconds: f64) -> Result<(), String> {
         if self.track_name.is_empty() {
             return Err("没有正在播放的歌曲".to_string());
@@ -433,6 +456,13 @@ impl AudioPlayer {
         // 当前歌曲时长（旧歌信息覆盖新歌/信息堆积），超界 seek 会让播放器
         // 位置超过时长，进度条出现超出最大值
         let target = seconds.clamp(0.0, self.duration as f64);
+        // 首次播放前（无 sink）：只记录待播起始位置，绝不创建 sink / 出声
+        if self.sink.is_none() {
+            self.position_offset = target as u64;
+            // 无 sink 即不可能在播；保持快照 playing=false，避免状态漂移
+            self.paused = true;
+            return Ok(());
+        }
         // 优先用 rodio 原生 try_seek（不重建 sink，无音频重叠、无 get_pos 断裂）
         if let Some(ref sink) = self.sink {
             let pos = Duration::from_secs_f64(target);
@@ -442,9 +472,25 @@ impl AudioPlayer {
                 return Ok(());
             }
         }
-        // fallback：没有 sink 或 try_seek 不支持，重建 sink + skip_duration
+        // fallback：try_seek 不支持，重建 sink + skip_duration；重建后保持原暂停态
+        let was_paused = self.paused;
+        self.rebuild_sink_for_seek(target, was_paused)
+    }
+
+    /// seek 的 fallback：重建 sink 并跳到 `target` 秒。
+    ///
+    /// `was_paused` 为 true 时，重建后重新暂停（`play_song` 会无条件起播，
+    /// 不处理就会在“暂停中 seek”时偷偷出声）。
+    fn rebuild_sink_for_seek(&mut self, target: f64, was_paused: bool) -> Result<(), String> {
         let name = self.track_name.clone();
-        self.play_song(&name, target)
+        self.play_song(&name, target)?;
+        if was_paused {
+            if let Some(ref sink) = self.sink {
+                sink.pause();
+            }
+            self.paused = true;
+        }
+        Ok(())
     }
 
     /// 设置音量
@@ -464,6 +510,43 @@ impl AudioPlayer {
         }
         // v4.12：播放范围/模式变了 → 重摇下一首（切到 Shuffle 必须摇；切走则清掉）
         self.ensure_pre_roll();
+    }
+
+    // ===== current_song_index 语义（全库下标） =====
+
+    /// 歌曲在全库 `playlist` 中的下标（-1 = 不在全库）。
+    fn playlist_index_of(&self, song: &str) -> i32 {
+        self.playlist
+            .iter()
+            .position(|s| s == song)
+            .map(|i| i as i32)
+            .unwrap_or(-1)
+    }
+
+    /// 把 `current_song_index` 同步为当前曲目在全库 `playlist` 中的下标。
+    ///
+    /// 唯一语义：**全库下标**（`get_playlist_with_tags` 回传的 `current_index`
+    /// 与全库 `songs` 同序）。它**不能**直接用来索引 `active_list` 子集：
+    /// 全库 [a,b,c,d,e]、集合 [c,d]、当前 c 时全库下标是 2，拿 2 去索引子集
+    /// 会得到 d —— 这正是「单曲循环 + 播放集合切错歌」的根因。
+    fn sync_current_song_index(&mut self) {
+        self.current_song_index = self.playlist_index_of(&self.track_name);
+    }
+
+    /// 单曲循环（Loop）应返回的歌：重播当前曲目。
+    ///
+    /// 在播放范围 `working`（active_list 子集或全库）内按**曲名**定位当前歌，
+    /// 而不是拿全库下标去 clamp。当前曲不在范围内（切集合后当前歌被排除）
+    /// → 兜底回集合第一首，保证永远只返回范围内的歌。
+    fn loop_target_song(&self, working: &[String]) -> Option<String> {
+        if working.is_empty() {
+            return None;
+        }
+        let idx = working
+            .iter()
+            .position(|s| s == &self.track_name)
+            .unwrap_or(0);
+        Some(working[idx].clone())
     }
 
     /// 获取下一首歌
@@ -487,13 +570,13 @@ impl AudioPlayer {
             return None;
         }
 
-        // 单曲循环
+        // 单曲循环：重播当前歌（按曲名在 working 里定位，不能用全库下标索引子集）
         if self.play_mode == PlayMode::Loop {
-            if self.current_song_index < 0 {
-                self.current_song_index = 0;
-            }
-            let idx = (self.current_song_index as usize).min(working.len().saturating_sub(1));
-            return Some(working[idx].clone());
+            let Some(target) = self.loop_target_song(&working) else {
+                return None;
+            };
+            self.current_song_index = self.playlist_index_of(&target);
+            return Some(target);
         }
 
         // 当前歌曲
@@ -552,11 +635,8 @@ impl AudioPlayer {
         self.play_history
             .push((next.clone(), !auto_play));
         self.history_index = (self.play_history.len() - 1) as i32;
-        self.current_song_index = working
-            .iter()
-            .position(|s| s == &next)
-            .map(|i| i as i32)
-            .unwrap_or(-1);
+        // current_song_index 统一为全库下标（不是 working 子集下标）
+        self.current_song_index = self.playlist_index_of(&next);
 
         // v4.12：本轮的"下一首"已被消费 → 立刻为新的下一首预摇，
         // 保证任何时刻 peek_next_song() 都指向真正会播的那首。
@@ -589,8 +669,7 @@ impl AudioPlayer {
             return None;
         }
         if self.play_mode == PlayMode::Loop {
-            let idx = (self.current_song_index.max(0) as usize).min(working.len() - 1);
-            return Some(working[idx].clone());
+            return self.loop_target_song(&working);
         }
         if self.play_mode == PlayMode::Shuffle {
             // 预摇结果可能因歌单变化而失效 → 失效就返回 None（调用方当作"不知道"），
@@ -657,24 +736,20 @@ impl AudioPlayer {
             return None;
         }
 
-        // 单曲循环
+        // 单曲循环：重播当前歌（同 get_next_song，按曲名在 working 内定位）
         if self.play_mode == PlayMode::Loop {
-            if self.current_song_index < 0 {
-                self.current_song_index = 0;
-            }
-            let idx = (self.current_song_index as usize).min(working.len().saturating_sub(1));
-            return Some(working[idx].clone());
+            let Some(target) = self.loop_target_song(&working) else {
+                return None;
+            };
+            self.current_song_index = self.playlist_index_of(&target);
+            return Some(target);
         }
 
         // 历史表中还有前一首
         if self.history_index > 0 {
             self.history_index -= 1;
             let prev = self.play_history[self.history_index as usize].0.clone();
-            self.current_song_index = working
-                .iter()
-                .position(|s| s == &prev)
-                .map(|i| i as i32)
-                .unwrap_or(-1);
+            self.current_song_index = self.playlist_index_of(&prev);
             return Some(prev);
         }
 
@@ -716,11 +791,7 @@ impl AudioPlayer {
 
         self.play_history.insert(0, (new_song.clone(), true));
         self.history_index = 0;
-        self.current_song_index = working
-            .iter()
-            .position(|s| s == &new_song)
-            .map(|i| i as i32)
-            .unwrap_or(-1);
+        self.current_song_index = self.playlist_index_of(&new_song);
 
         Some(new_song)
     }
@@ -779,6 +850,10 @@ impl AudioPlayer {
     }
 
     /// 获取播放列表（带标签）
+    ///
+    /// 返回值第三项 `current_index` 是当前曲目在**全库 playlist** 中的下标
+    /// （与返回的 `songs` 同序；-1 = 无当前曲目/不在全库）。它是 `current_song_index`
+    /// 的唯一语义；播放集合（active_list）子集下标不对外暴露。
     pub fn get_playlist_with_tags(&mut self) -> (Vec<PlaylistSong>, String, i32) {
         self.refresh_playlist();
         let tags = self.load_tags();
@@ -822,11 +897,13 @@ impl AudioPlayer {
 
     /// 删除歌曲
     pub fn delete_song(&mut self, song_name: &str) -> Result<(), String> {
+        // 先做安全解析：拒绝 `../`、绝对路径、路径分隔符、`tags.json` 等，
+        // 保证只能删除 music_dir 下的歌曲文件（防任意文件删除）
+        let path = self.resolve_song_path(song_name)?;
         if self.track_name == song_name {
             return Err("无法删除当前已加载的歌曲".to_string());
         }
-        let path = self.music_dir.join(song_name);
-        if !path.exists() {
+        if !path.is_file() {
             return Err("歌曲文件不存在".to_string());
         }
         fs::remove_file(&path).map_err(|e| format!("删除文件失败: {}", e))?;
@@ -1302,13 +1379,8 @@ impl AudioPlayer {
         self.active_list = Some(dedup);
         self.play_history.clear();
         self.history_index = -1;
-        if let Some(list) = &self.active_list {
-            self.current_song_index = list
-                .iter()
-                .position(|s| s == &self.track_name)
-                .map(|i| i as i32)
-                .unwrap_or(0);
-        }
+        // current_song_index 保持全库下标语义（不是 active_list 下标）
+        self.sync_current_song_index();
         // v4.12：播放范围变了 → 旧预摇结果可能已不在范围内，重摇
         self.ensure_pre_roll();
     }
@@ -1404,9 +1476,11 @@ impl AudioPlayer {
             if !self.paused {
                 self.play_song(&song, position as f64)?;
             } else {
-                // 暂停状态：加载歌曲信息但不播放
+                // 暂停状态：加载歌曲信息但不播放；保留当前进度作为待播起始位置
                 self.duration = self.get_song_duration(&song);
                 self.track_name = song;
+                self.position_offset = position;
+                self.sync_current_song_index();
             }
         }
 
@@ -1452,6 +1526,42 @@ impl AudioPlayer {
     pub fn playlist(&self) -> &[String] {
         &self.playlist
     }
+}
+
+/// 歌曲文件名校验：只接受 `music_dir` 下的**单层安全文件名**。
+///
+/// 拒绝：
+/// - 空串、`.`、`..`；
+/// - 任何路径分隔符 `/` `\`、绝对路径/盘符前缀（`C:\x`、`C:x`、`\\server\share`）、
+///   NUL 与 Windows 非法字符 `<>:"|?*`；
+/// - 元数据文件 `tags.json`（不是歌曲；防止按歌曲名接口误删/覆盖标签库）。
+///
+/// 通过后仍校验 `Path::components()` 恰好是单个 `Normal` 组件（跨平台兜底：
+/// Windows 的 `C:foo` / `\foo` 会带 Prefix/RootDir，`Path::join` 会替换掉基目录）。
+/// 中文、空格、括号、`-` 等合法文件名不受影响。
+pub(crate) fn is_safe_song_file_name(song_name: &str) -> bool {
+    if song_name.is_empty() || song_name == "." || song_name == ".." {
+        return false;
+    }
+    if song_name.eq_ignore_ascii_case("tags.json") {
+        return false;
+    }
+    // Windows 会静默去掉文件名末尾的点和空格（`tags.json.` / `tags.json ` 实际
+    // 会命中 tags.json），必须拒绝，避免绕过上面的元数据文件保护。
+    if song_name.ends_with('.') || song_name.ends_with(' ') {
+        return false;
+    }
+    if song_name
+        .chars()
+        .any(|c| matches!(c, '/' | '\\' | '\0' | '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return false;
+    }
+    let mut comps = std::path::Path::new(song_name).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
 }
 
 /// 解析歌曲记录 JSON 为 (path, tags, source)，兼容旧版单标签结构：
@@ -2012,5 +2122,396 @@ mod tests {
         assert!(player.has_active_list());
         player.clear_play_list();
         assert_eq!(player.active_list_songs(), Vec::<String>::new());
+    }
+
+    // ===== 修复回归：Loop + 播放集合 / 首次 seek / 路径穿越 =====
+
+    /// 全库 [a,b,c,d,e]、播放集合 [c,d]、当前 c、单曲循环：
+    /// 下一首/上一首/peek 都应仍是 c（旧 bug：refresh 后全库下标 2 被拿去
+    /// 索引子集 [c,d] 并 clamp 到 1 → 返回 d）。
+    #[test]
+    fn test_loop_with_active_list_repeats_current_song() {
+        let (_dir, mut p) = player_with_files(
+            &["a.mp3", "b.mp3", "c.mp3", "d.mp3", "e.mp3"],
+            PlayMode::Loop,
+        );
+        p.track_name = "c.mp3".to_string();
+        p.set_play_list(vec!["c.mp3".to_string(), "d.mp3".to_string()]);
+
+        assert_eq!(
+            p.get_next_song(false).as_deref(),
+            Some("c.mp3"),
+            "Loop 下一首应重播当前歌 c"
+        );
+        assert_eq!(
+            p.get_prev_song().as_deref(),
+            Some("c.mp3"),
+            "Loop 上一首应重播当前歌 c"
+        );
+        // 模拟 music_peek_next：先 refresh 再 peek
+        p.refresh_playlist();
+        assert_eq!(
+            p.peek_next_song().as_deref(),
+            Some("c.mp3"),
+            "Loop peek 应返回当前歌 c"
+        );
+        assert_eq!(p.current_song_index, 2, "current_song_index 应保持全库下标 2");
+    }
+
+    /// 集合 [c,d] 当前 c：Order 下一首 d、再回 c；不越出集合。
+    #[test]
+    fn test_order_with_active_list_next_stays_in_set() {
+        let (_dir, mut p) = player_with_files(
+            &["a.mp3", "b.mp3", "c.mp3", "d.mp3", "e.mp3"],
+            PlayMode::Order,
+        );
+        p.track_name = "c.mp3".to_string();
+        p.set_play_list(vec!["c.mp3".to_string(), "d.mp3".to_string()]);
+
+        assert_eq!(p.get_next_song(false).as_deref(), Some("d.mp3"));
+        // get_next_song 只算“下一首”，track_name 由 play_song 更新；这里模拟切歌
+        p.track_name = "d.mp3".to_string();
+        assert_eq!(
+            p.get_next_song(false).as_deref(),
+            Some("c.mp3"),
+            "集合内列表循环回 c"
+        );
+        assert_eq!(p.current_song_index, 2, "切回 c 后全库下标应为 2");
+    }
+
+    /// 集合 [c,d] 当前 c：Shuffle 只摇集合内的 d，peek 与实际一致。
+    #[test]
+    fn test_shuffle_with_active_list_only_picks_in_set() {
+        let (_dir, mut p) = player_with_files(
+            &["a.mp3", "b.mp3", "c.mp3", "d.mp3", "e.mp3"],
+            PlayMode::Shuffle,
+        );
+        p.track_name = "c.mp3".to_string();
+        p.set_play_list(vec!["c.mp3".to_string(), "d.mp3".to_string()]);
+
+        let peeked = p.peek_next_song();
+        assert_eq!(
+            peeked.as_deref(),
+            Some("d.mp3"),
+            "预摇应只从集合内选且不等于当前歌"
+        );
+        assert_eq!(p.get_next_song(false), peeked, "Shuffle peek 与实际一致");
+    }
+
+    /// 当前歌不在播放集合内（切集合把当前歌排除）→ Loop 兜底回集合第一首，
+    /// 不越界、不返回集合外的歌。
+    #[test]
+    fn test_loop_falls_back_to_first_active_song_when_current_outside_set() {
+        let (_dir, mut p) =
+            player_with_files(&["a.mp3", "b.mp3", "c.mp3", "d.mp3"], PlayMode::Loop);
+        p.track_name = "a.mp3".to_string();
+        p.set_play_list(vec!["c.mp3".to_string(), "d.mp3".to_string()]);
+        assert_eq!(p.get_next_song(false).as_deref(), Some("c.mp3"));
+
+        // 当前歌连全库都不在（如刚被删）→ 兜底仍为集合第一首
+        p.track_name = "e.mp3".to_string();
+        assert_eq!(p.get_next_song(false).as_deref(), Some("c.mp3"));
+        assert_eq!(p.peek_next_song().as_deref(), Some("c.mp3"));
+    }
+
+    /// current_song_index 语义 = 全库 playlist 下标：集合 [c,d] 当前 c 时，
+    /// get_playlist_with_tags 的 current_index 必须能索引全库 songs（指向 c）。
+    #[test]
+    fn test_current_index_stays_full_library_index_with_active_list() {
+        let (_dir, mut p) = player_with_files(
+            &["a.mp3", "b.mp3", "c.mp3", "d.mp3", "e.mp3"],
+            PlayMode::Order,
+        );
+        p.track_name = "c.mp3".to_string();
+        p.set_play_list(vec!["c.mp3".to_string(), "d.mp3".to_string()]);
+
+        let (songs, current, index) = p.get_playlist_with_tags();
+        assert_eq!(current, "c.mp3");
+        assert_eq!(index, 2);
+        assert_eq!(
+            songs[index as usize].name, "c.mp3",
+            "current_index 必须能索引全库 songs"
+        );
+    }
+
+    /// 生成一段合法的最小 PCM WAV（16-bit 单声道 8000Hz 静音），供不依赖声卡的播放单测。
+    fn write_test_wav(path: &std::path::Path, seconds: u32) {
+        let sample_rate: u32 = 8000;
+        let channels: u16 = 1;
+        let bits: u16 = 16;
+        let data_len = sample_rate * channels as u32 * (bits as u32 / 8) * seconds;
+        let mut buf = Vec::with_capacity(44 + data_len as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_len).to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&channels.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(
+            &(sample_rate * channels as u32 * (bits as u32 / 8)).to_le_bytes(),
+        );
+        buf.extend_from_slice(&(channels * (bits / 8)).to_le_bytes());
+        buf.extend_from_slice(&bits.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_len.to_le_bytes());
+        buf.extend(std::iter::repeat(0u8).take(data_len as usize));
+        std::fs::write(path, buf).expect("写入测试 WAV 失败");
+    }
+
+    /// 首次播放前 seek：只记录待播起始位置，不创建 sink、不出声；快照保持暂停。
+    /// 之后首次播放（toggle_play）必须从该位置起播。
+    #[test]
+    fn test_seek_before_first_play_records_pending_position_without_starting_audio() {
+        let dir = tempfile::TempDir::new().expect("创建临时目录失败");
+        write_test_wav(&dir.path().join("a.wav"), 2);
+        let mut p = AudioPlayer::new();
+        p.set_music_dir(dir.path().to_path_buf());
+        p.track_name = "a.wav".to_string();
+        p.refresh_playlist();
+        p.duration = p.get_song_duration("a.wav");
+        assert_eq!(p.duration, 2, "测试 WAV 时长应为 2s");
+        p.play_mode = PlayMode::Order;
+        p.playing = true; // 模拟 init 后：已选中曲目、暂停等待首次播放
+        p.paused = true;
+
+        p.seek(1.0).expect("首次 seek 应成功");
+        assert!(
+            p.sink.is_none(),
+            "首次 seek 不得创建 sink（旧实现会回退 play_song 真正出声）"
+        );
+        assert!(!p.is_playing(), "首次 seek 不得起播");
+        assert!(
+            !p.snapshot().playing,
+            "快照 playing 应保持 false，避免音频在播而 UI 显示暂停"
+        );
+        assert_eq!(p.get_position(), 1, "位置应记录为待播起始位置 1s");
+        assert_eq!(p.current_track(), "a.wav");
+        assert_eq!(p.current_song_index, 0, "当前曲目全库下标应为 0");
+
+        // 首次播放：用内存 mixer 模拟输出设备（不需要真实声卡），验证从 1s 起播
+        let (mixer, _output) = rodio::mixer::mixer(2, 44_100);
+        p.mixer = Some(mixer);
+        let first_play = p.toggle_play().expect("首次播放应成功");
+        assert!(first_play, "首次 toggle_play 应返回 true");
+        assert!(p.sink.is_some(), "首次播放后应创建 sink");
+        assert!(p.is_playing(), "首次播放后应处于播放态");
+        assert_eq!(
+            p.position_offset, 1,
+            "首次播放应从 seek 记录的 1s 起播（不是 0）"
+        );
+        assert_eq!(p.get_position(), 1);
+    }
+
+    /// 首次 seek 目标钳制到 [0, duration]，且无当前曲目时拒绝。
+    #[test]
+    fn test_seek_clamps_to_duration_and_requires_track() {
+        let mut p = AudioPlayer::new();
+        assert!(p.seek(5.0).is_err(), "没有当前曲目时 seek 应报错");
+
+        p.track_name = "a.mp3".to_string();
+        p.duration = 10;
+        p.seek(-5.0).unwrap();
+        assert_eq!(p.get_position(), 0, "负数目标应钳制到 0");
+        p.seek(999.0).unwrap();
+        assert_eq!(p.get_position(), 10, "超界目标应钳制到时长");
+        assert!(p.sink.is_none(), "sink 仍不应被创建");
+    }
+
+    /// 已起播后（sink 存在）seek：走 try_seek 分支，不重建 sink、不改变暂停态。
+    #[test]
+    fn test_seek_with_existing_sink_keeps_pause_state() {
+        let dir = tempfile::TempDir::new().expect("创建临时目录失败");
+        write_test_wav(&dir.path().join("a.wav"), 2);
+        let mut p = AudioPlayer::new();
+        p.set_music_dir(dir.path().to_path_buf());
+        p.track_name = "a.wav".to_string();
+        p.refresh_playlist();
+        p.duration = 2;
+        // 模拟已经起播过、当前暂停：sink 存在；空队列 sound_count=0，
+        // try_seek 立即返回 Ok（测试不依赖真实音频设备/消费线程）
+        p.sink = Some(rodio::Sink::new().0);
+        p.playing = true;
+        p.paused = true;
+
+        p.seek(1.0).expect("已有 sink 时 seek 应成功");
+        assert!(p.sink.is_some(), "不应重建/丢弃 sink");
+        assert!(p.paused, "暂停态 seek 后必须仍为暂停");
+        assert!(!p.is_playing(), "暂停中 seek 不得偷偷恢复播放");
+        assert_eq!(p.position_offset, 0, "try_seek 成功后应清除 skip 偏移");
+    }
+
+    /// try_seek 不支持的 fallback 重建：原暂停态必须保持；原播放态则继续播放。
+    #[test]
+    fn test_seek_fallback_preserves_paused_state() {
+        let dir = tempfile::TempDir::new().expect("创建临时目录失败");
+        write_test_wav(&dir.path().join("a.wav"), 2);
+        let mut p = AudioPlayer::new();
+        p.set_music_dir(dir.path().to_path_buf());
+        p.track_name = "a.wav".to_string();
+        p.refresh_playlist();
+        p.duration = 2;
+        p.playing = true;
+        p.paused = true;
+        let (mixer, _output) = rodio::mixer::mixer(2, 44_100);
+        p.mixer = Some(mixer);
+
+        p.rebuild_sink_for_seek(1.0, true).expect("fallback 重建应成功");
+        assert!(p.sink.is_some(), "fallback 应重建 sink");
+        assert!(p.paused, "重建 sink 后必须保持暂停");
+        assert!(!p.is_playing(), "暂停中 seek fallback 不得偷偷起播");
+        assert_eq!(p.position_offset, 1, "应跳过 1s");
+
+        // 播放中 fallback → 保持播放
+        p.rebuild_sink_for_seek(1.0, false).expect("播放中 fallback 应成功");
+        assert!(!p.paused, "播放中 fallback 不应被暂停");
+        assert!(p.is_playing(), "播放中 fallback 应继续播放");
+    }
+
+    // ===== 安全歌曲名解析（路径穿越防护） =====
+
+    #[test]
+    fn test_is_safe_song_file_name_rejects_traversal_and_absolute() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../x.mp3",
+            "..\\..\\x.mp3",
+            "a/b.mp3",
+            "a\\b.mp3",
+            "/etc/passwd",
+            "C:\\Windows\\x.mp3",
+            "C:evil.mp3",
+            "\\\\server\\share\\x.mp3",
+            "a\0b.mp3",
+            "a|b.mp3",
+            "tags.json",
+            "TAGS.JSON",
+            "tags.json.",
+            "tags.json ",
+            "...",
+        ] {
+            assert!(
+                !is_safe_song_file_name(bad),
+                "应拒绝非法歌曲名: {:?}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_safe_song_file_name_accepts_legit_names() {
+        for good in [
+            "a.mp3",
+            "周杰伦 - 晴天.mp3",
+            "song - 副本 (1).mp3",
+            "内置歌 - 番茄钟.m4a",
+            "My Song (Live) [2024].flac",
+            "a.b.c.ogg",
+        ] {
+            assert!(is_safe_song_file_name(good), "合法文件名应通过: {:?}", good);
+        }
+    }
+
+    #[test]
+    fn test_resolve_song_path_stays_inside_music_dir() {
+        let dir = tempfile::TempDir::new().expect("创建临时目录失败");
+        let music_dir = dir.path().join("music");
+        std::fs::create_dir_all(&music_dir).unwrap();
+        let mut p = AudioPlayer::new();
+        p.set_music_dir(music_dir.clone());
+
+        assert_eq!(
+            p.resolve_song_path("周杰伦 - 晴天.mp3").unwrap(),
+            music_dir.join("周杰伦 - 晴天.mp3")
+        );
+        for bad in ["../outside.mp3", "..\\outside.mp3", "sub/a.mp3", "..", ".", ""] {
+            assert!(
+                p.resolve_song_path(bad).is_err(),
+                "路径穿越/非法名应被拒绝: {:?}",
+                bad
+            );
+        }
+        let abs = dir.path().join("outside.mp3");
+        assert!(
+            p.resolve_song_path(&abs.to_string_lossy()).is_err(),
+            "绝对路径应被拒绝"
+        );
+    }
+
+    /// delete_song 路径穿越：旧实现 `music_dir.join("..\\outside.mp3")` 会删掉
+    /// 目录外文件；修复后必须拒绝，且合法中文/空格文件名仍可删除。
+    #[test]
+    fn test_delete_song_rejects_path_traversal_and_never_deletes_outside_file() {
+        let root = tempfile::TempDir::new().expect("创建临时目录失败");
+        let music_dir = root.path().join("music");
+        std::fs::create_dir_all(&music_dir).unwrap();
+        let outside = root.path().join("outside.mp3");
+        std::fs::write(&outside, b"outside").unwrap();
+        let mut p = AudioPlayer::new();
+        p.set_music_dir(music_dir.clone());
+        p.refresh_playlist();
+
+        for bad in ["../outside.mp3", "..\\outside.mp3", "..", ".", ""] {
+            assert!(p.delete_song(bad).is_err(), "非法歌曲名应被拒绝: {:?}", bad);
+            assert!(
+                outside.exists(),
+                "目录外文件不得被删除（尝试: {:?}）",
+                bad
+            );
+        }
+        let abs = outside.to_string_lossy().to_string();
+        assert!(p.delete_song(&abs).is_err(), "绝对路径应被拒绝");
+        assert!(outside.exists(), "目录外文件不得被删除（绝对路径）");
+
+        // 合法文件名（中文 + 空格）仍可正常删除
+        std::fs::write(music_dir.join("我的 歌.mp3"), b"x").unwrap();
+        p.refresh_playlist();
+        p.delete_song("我的 歌.mp3").expect("合法歌曲名应可删除");
+        assert!(!music_dir.join("我的 歌.mp3").exists(), "合法歌曲应被删除");
+        assert!(outside.exists(), "目录外文件保持不动");
+    }
+
+    #[test]
+    fn test_play_song_and_duration_reject_traversal() {
+        let root = tempfile::TempDir::new().expect("创建临时目录失败");
+        let music_dir = root.path().join("music");
+        std::fs::create_dir_all(&music_dir).unwrap();
+        let outside = root.path().join("outside.mp3");
+        std::fs::write(&outside, b"outside").unwrap();
+        let mut p = AudioPlayer::new();
+        p.set_music_dir(music_dir);
+
+        assert_eq!(
+            p.get_song_duration("../outside.mp3"),
+            0,
+            "非法名不得读取目录外文件时长"
+        );
+        let err = p
+            .play_song("../outside.mp3", 0.0)
+            .expect_err("非法名不得播放");
+        assert_eq!(err, "invalid_song_name");
+        assert!(p.sink.is_none(), "非法名不得创建 sink");
+        assert!(outside.exists(), "目录外文件不得被改动");
+    }
+
+    /// 元数据文件不是歌曲：delete_song("tags.json") 不得把标签/目录库删掉。
+    #[test]
+    fn test_delete_song_refuses_metadata_file() {
+        let dir = tempfile::TempDir::new().expect("创建临时目录失败");
+        let music_dir = dir.path().join("music");
+        std::fs::create_dir_all(&music_dir).unwrap();
+        std::fs::write(music_dir.join("tags.json"), b"{}").unwrap();
+        let mut p = AudioPlayer::new();
+        p.set_music_dir(music_dir.clone());
+        p.refresh_playlist();
+
+        assert!(p.delete_song("tags.json").is_err(), "元数据文件不能当歌曲删除");
+        assert!(
+            music_dir.join("tags.json").exists(),
+            "tags.json 不应被删除"
+        );
     }
 }

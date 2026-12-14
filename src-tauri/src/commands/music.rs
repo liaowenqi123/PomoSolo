@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::time::{interval, Duration};
 
-use crate::modules::audio_player::{AudioPlayer, PlayMode};
+use crate::modules::audio_player::{is_safe_song_file_name, AudioPlayer, PlayMode};
 use crate::state::MusicState;
 
 /// 获取音乐目录路径
@@ -320,6 +320,16 @@ pub async fn music_seek(app: AppHandle, seconds: f64) -> Result<(), String> {
         }),
     );
 
+    // 同步播放态，防 UI 与音频状态漂移：
+    // - 首次播放前 seek 只记录待播位置，不起播（is_playing=false，UI 保持暂停）；
+    // - 暂停中 seek fallback 重建 sink 后保持暂停；
+    // - 播放中 seek 仍为播放态。
+    // 旧实现首次 seek 会偷偷起播却只发 progress，导致音频在播而 UI 显示暂停。
+    let _ = app.emit(
+        "music-play-state",
+        json!({ "playing": player.is_playing() }),
+    );
+
     Ok(())
 }
 
@@ -568,7 +578,10 @@ fn read_song_chunk_raw(app: &AppHandle, name: &str, chunk_index: u32) -> Result<
         Ok(d) => d,
         Err(e) => return Err(json!({ "success": false, "error": e })),
     };
-    let path = music_dir.join(name);
+    let Some(name) = safe_transfer_song_name(name) else {
+        return Err(json!({ "success": false, "error": "invalid_song_name" }));
+    };
+    let path = music_dir.join(&name);
     if !path.is_file() {
         return Err(json!({ "success": false, "error": "song_missing" }));
     }
@@ -601,6 +614,15 @@ fn sanitize_song_name(name: &str) -> String {
         .collect()
 }
 
+/// 歌曲名进入文件系统前的统一安全处理（P2P 传歌/落盘）：
+/// 先 sanitize（去目录部分与非法字符），再要求结果是安全单层文件名
+/// （拒绝空、`.`、`..`、`tags.json` 等；规则见
+/// [`crate::modules::audio_player::is_safe_song_file_name`]）。
+fn safe_transfer_song_name(song_name: &str) -> Option<String> {
+    let name = sanitize_song_name(song_name);
+    is_safe_song_file_name(&name).then_some(name)
+}
+
 /// 临时分片目录（app_data_dir/.transfer/）
 fn transfer_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let app_data_dir = app
@@ -619,10 +641,9 @@ pub async fn music_read_song_chunk(
     song_name: String,
     chunk_index: u32,
 ) -> Result<Value, String> {
-    let name = sanitize_song_name(&song_name);
-    if name.is_empty() {
+    let Some(name) = safe_transfer_song_name(&song_name) else {
         return Ok(json!({ "success": false, "error": "invalid_song_name" }));
-    }
+    };
     let music_dir = get_music_dir(&app)?;
     let path = music_dir.join(&name);
     if !path.is_file() {
@@ -667,8 +688,10 @@ pub async fn music_receive_song_chunk(
     total_chunks: u32,
     data_base64: String,
 ) -> Result<Value, String> {
-    let name = sanitize_song_name(&song_name);
-    if name.is_empty() || total_chunks == 0 || chunk_index >= total_chunks {
+    let Some(name) = safe_transfer_song_name(&song_name) else {
+        return Ok(json!({ "success": false, "error": "invalid_song_name" }));
+    };
+    if total_chunks == 0 || chunk_index >= total_chunks {
         return Ok(json!({ "success": false, "error": "invalid_params" }));
     }
     let tdir = transfer_dir(&app)?;
@@ -693,10 +716,9 @@ pub async fn music_read_song_chunk_bin(
     song_name: String,
     chunk_index: u32,
 ) -> Result<Value, String> {
-    let name = sanitize_song_name(&song_name);
-    if name.is_empty() {
+    let Some(name) = safe_transfer_song_name(&song_name) else {
         return Ok(json!({ "success": false, "error": "invalid_song_name" }));
-    }
+    };
     match read_song_chunk_raw(&app, &name, chunk_index) {
         Ok((chunk, total_chunks)) => Ok(json!({
             "success": true,
@@ -721,8 +743,10 @@ pub async fn music_receive_song_chunk_bin(
     total_chunks: u32,
     data: Vec<u8>,
 ) -> Result<Value, String> {
-    let name = sanitize_song_name(&song_name);
-    if name.is_empty() || total_chunks == 0 || chunk_index >= total_chunks {
+    let Some(name) = safe_transfer_song_name(&song_name) else {
+        return Ok(json!({ "success": false, "error": "invalid_song_name" }));
+    };
+    if total_chunks == 0 || chunk_index >= total_chunks {
         return Ok(json!({ "success": false, "error": "invalid_params" }));
     }
     let tdir = transfer_dir(&app)?;
@@ -739,8 +763,10 @@ pub async fn music_finalize_song(
     song_name: String,
     total_chunks: u32,
 ) -> Result<Value, String> {
-    let name = sanitize_song_name(&song_name);
-    if name.is_empty() || total_chunks == 0 {
+    let Some(name) = safe_transfer_song_name(&song_name) else {
+        return Ok(json!({ "success": false, "error": "invalid_song_name" }));
+    };
+    if total_chunks == 0 {
         return Ok(json!({ "success": false, "error": "invalid_params" }));
     }
     let tdir = transfer_dir(&app)?;
@@ -988,6 +1014,32 @@ mod tests {
     fn test_sanitize_song_name_keeps_normal() {
         assert_eq!(sanitize_song_name("刚刚好.m4a"), "刚刚好.m4a");
         assert_eq!(sanitize_song_name("song - 副本 (1).mp3"), "song - 副本 (1).mp3");
+    }
+
+    #[test]
+    fn test_safe_transfer_song_name_strips_path_and_rejects_special_names() {
+        // 旧行为保留：路径部分被剥离，合法文件名原样通过
+        assert_eq!(
+            safe_transfer_song_name("..\\..\\evil.mp3").as_deref(),
+            Some("evil.mp3")
+        );
+        assert_eq!(
+            safe_transfer_song_name("folder/周杰伦 - 晴天.mp3").as_deref(),
+            Some("周杰伦 - 晴天.mp3")
+        );
+        assert_eq!(
+            safe_transfer_song_name("刚刚好.m4a").as_deref(),
+            Some("刚刚好.m4a")
+        );
+        // 空 / . / .. / 元数据文件（含路径伪装）一律拒绝
+        for bad in ["", ".", "..", "tags.json", "..\\..\\tags.json", "TAGS.JSON"] {
+            assert_eq!(
+                safe_transfer_song_name(bad),
+                None,
+                "不得把 {:?} 当作可传输/落盘的歌曲名",
+                bad
+            );
+        }
     }
 
     #[test]

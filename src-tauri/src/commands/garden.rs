@@ -1,6 +1,10 @@
 //! 菜园子 commands
 //!
-//! 直接对接 modules/data_manager.rs 的 read_garden_data / write_garden_data。
+//! 数据访问统一走 modules/data_manager.rs：
+//! - `garden_read` 只读；
+//! - 所有写命令必须经由 `with_garden`（或 `lock_garden_rmw` + 手动读改写）持有菜园子全局
+//!   写事务锁，保证整段「读 → 改 → 写」原子串行，避免并发命令互相覆盖丢账；
+//! - 纯逻辑 helper（`apply_*`）不取锁，供命令闭包与并发单测复用。
 //! 完整复刻旧版 electron/src/modules/dataManager.js 的菜园子逻辑：
 //! - 23 个成就（含隐藏 easteregg）
 //! - CropCfg 作物配置表（后端定价，前端不可控）
@@ -9,6 +13,7 @@
 //! - sell_all 一键清空作物
 //! - signin 基础 + WEEKLY_REWARDS + CONTINUOUS_REWARDS + 周六随机种子
 //! - 成就统计 achievementStats + check_and_unlock_achievements
+//! - 土地解锁按 PLOT_UNLOCK_CONFIG 校验（金币扣款 / 成就条件）并原子落盘
 
 use rand::seq::SliceRandom;
 use rand::thread_rng;
@@ -508,203 +513,124 @@ pub fn check_and_unlock_achievements(garden: &mut Value) -> Vec<AchievementCfg> 
     to_unlock
 }
 
-// ===== 命令 =====
+// ===== 土地解锁配置（后端权威，与前端 PLOT_UNLOCK_CONFIG 对齐）=====
 
-/// 读取菜园子数据
-#[tauri::command]
-pub async fn garden_read(app: AppHandle) -> Result<Value, String> {
-    data_manager::read_garden_data(&app)
+/// 土地解锁规则
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlotUnlockRule {
+    /// 默认解锁（索引 0-5）
+    Default,
+    /// 金币购买：解锁时扣除指定金币
+    Coins(u64),
+    /// 成就条件：对应成就 unlocked 后才可解锁
+    Achievement(&'static str),
 }
 
-/// 写入菜园子数据
-#[tauri::command]
-pub async fn garden_write(app: AppHandle, data: Value) -> Result<(), String> {
-    data_manager::write_garden_data(&app, &data)
+/// 12 块土地的解锁配置（与前端 `PLOT_UNLOCK_CONFIG` 保持一致）
+pub const PLOT_UNLOCK_CONFIG: [PlotUnlockRule; 12] = [
+    PlotUnlockRule::Default,
+    PlotUnlockRule::Default,
+    PlotUnlockRule::Default,
+    PlotUnlockRule::Default,
+    PlotUnlockRule::Default,
+    PlotUnlockRule::Default,
+    PlotUnlockRule::Coins(100),
+    PlotUnlockRule::Coins(150),
+    PlotUnlockRule::Achievement("signin100"),
+    PlotUnlockRule::Achievement("coins5000"),
+    PlotUnlockRule::Coins(500),
+    PlotUnlockRule::Coins(800),
+];
+
+/// 成就解锁条件的可读文案（取成就配置里的 description）
+fn unlock_requirement_label(achievement_id: &str) -> &'static str {
+    ACHIEVEMENT_CONFIG
+        .iter()
+        .find(|c| c.id == achievement_id)
+        .map(|c| c.description)
+        .unwrap_or("对应成就")
 }
 
-/// 种植：在指定土地种植作物
-/// 参照旧版 gardenPlant：
-/// 1. 检查种子数量（seeds[crop] > 0）
-/// 2. 检查土地锁定状态（plot.locked）
-/// 3. 检查土地是否已有作物（plot.crop 不为 null）
-/// 4. 扣减种子，写入 plots[plot_id] = {crop, progress: 0, plantedAt: ISO时间}
-/// 5. 更新 achievementStats.totalPlantCount +1，触发成就
-#[tauri::command]
-pub async fn garden_plant(app: AppHandle, plot_id: u32, crop: String) -> Result<Value, String> {
-    let mut data = data_manager::read_garden_data(&app)?;
-    let obj = data.as_object_mut().ok_or("garden data 不是对象")?;
-
-    // 校验作物类型
-    if crop_cfg(&crop).is_none() {
-        return Err(format!("未知作物类型: {}", crop));
-    }
-
-    // 检查种子数量
-    let seed_count = obj
-        .get("seeds")
-        .and_then(|v| v.as_object())
-        .and_then(|s| s.get(&crop))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    if seed_count == 0 {
-        return Err("种子不足".to_string());
-    }
-
-    // 检查土地状态（锁定 / 已有作物）
-    let (locked, has_crop) = {
-        let plots = obj
-            .get("plots")
-            .and_then(|v| v.as_array())
-            .ok_or("plots 不是数组")?;
-        if plot_id as usize >= plots.len() {
-            return Err("土地不存在".to_string());
-        }
-        let plot = &plots[plot_id as usize];
-        let locked = plot.get("locked").and_then(|v| v.as_bool()).unwrap_or(false);
-        let has_crop = plot.get("crop").and_then(|v| v.as_str()).is_some();
-        (locked, has_crop)
-    };
-    if locked {
-        return Err("土地未解锁".to_string());
-    }
-    if has_crop {
-        return Err("土地上已有作物".to_string());
-    }
-
-    // 扣减种子
-    {
-        let seeds = obj
-            .entry("seeds".to_string())
-            .or_insert(Value::Object(Map::new()));
-        if let Some(seeds_obj) = seeds.as_object_mut() {
-            seeds_obj.insert(crop.clone(), Value::from(seed_count - 1));
-        }
-    }
-
-    // 写入种植信息（保留 locked: false，与旧版隐性字段一致）
-    {
-        let plots = obj
-            .entry("plots".to_string())
-            .or_insert(Value::Array(vec![]));
-        if let Some(arr) = plots.as_array_mut() {
-            if (plot_id as usize) < arr.len() {
-                arr[plot_id as usize] = json!({
-                    "id": plot_id,
-                    "crop": crop,
-                    "progress": 0,
-                    "plantedAt": now_iso_utc(),
-                    "locked": false
-                });
-            }
-        }
-    }
-
-    // 更新种植统计 + 检查成就
-    update_achievement_stats(&mut data, "plant", "", 0);
-    let unlocked = check_and_unlock_achievements(&mut data);
-
-    data_manager::write_garden_data(&app, &data)?;
-
-    // 返回 GardenOperationResult 形状，与前端 applyResult 期望一致
-    Ok(json!({
-        "success": true,
-        "gardenData": data,
-        "unlockedAchievements": unlocked.iter().map(|c| achievement_to_json(c)).collect::<Vec<_>>()
-    }))
-}
-
-/// 快捷种植：在指定空地直接种下"最优种子"（v3 设计，Phase B 补齐）
+/// 解锁土地（纯函数）：
+/// - 校验土地索引与锁定状态；已解锁再次调用为幂等（不扣款、不清除已有作物，返回 false）；
+/// - 金币地：校验 coins 足够 → 扣款；
+/// - 成就地：校验对应成就 unlocked → 放行；
+/// - 通过后把该地块替换为空地（locked: false）。
 ///
-/// 推荐算法：按作物价值降序（CROP_CONFIG 升序排列 → 反向遍历），取库存中第一个
-/// 数量 > 0 的种子。隔离架构下菜园子不反问时钟，"预计剩余专注时间内成熟"由
-/// 用户自行判断（长按仍可打开轮盘自选）。
-/// 返回 GardenOperationResult 形状 + `crop` 字段（实际种下的作物 key）。
-#[tauri::command]
-pub async fn garden_plant_quick(app: AppHandle, plot_id: u32) -> Result<Value, String> {
-    let mut data = data_manager::read_garden_data(&app)?;
+/// 返回 `Ok(true)` 表示状态已变更（调用方需写回），`Ok(false)` 表示已解锁无需写回。
+pub fn apply_unlock(data: &mut Value, plot_id: u32) -> Result<bool, String> {
     let obj = data.as_object_mut().ok_or("garden data 不是对象")?;
+    let rule = PLOT_UNLOCK_CONFIG
+        .get(plot_id as usize)
+        .copied()
+        .ok_or("土地不存在")?;
 
-    // 校验土地状态（锁定 / 已有作物 / 枯萎）
-    {
+    // 读取当前锁定状态（read_garden_data 的 ensure_plots_complete 保证 12 块地）
+    let locked = {
         let plots = obj
             .get("plots")
             .and_then(|v| v.as_array())
             .ok_or("plots 不是数组")?;
-        if plot_id as usize >= plots.len() {
-            return Err("土地不存在".to_string());
-        }
-        let plot = &plots[plot_id as usize];
-        if plot.get("locked").and_then(|v| v.as_bool()).unwrap_or(false) {
-            return Err("土地未解锁".to_string());
-        }
-        if plot.get("crop").and_then(|v| v.as_str()).is_some() {
-            return Err("土地上已有作物".to_string());
-        }
-        if plot.get("wilted").and_then(|v| v.as_bool()).unwrap_or(false) {
-            return Err("作物枯萎中，完成一个番茄钟救活".to_string());
-        }
+        let plot = plots.get(plot_id as usize).ok_or("土地不存在")?;
+        plot.get("locked").and_then(|v| v.as_bool()).unwrap_or(false)
+    };
+    if !locked {
+        // 已解锁：幂等返回，不扣款、不清除土地上已有作物
+        return Ok(false);
     }
 
-    // 推荐最优种子：库存中价值最高的作物
-    let seeds_value = obj
-        .get("seeds")
-        .cloned()
-        .unwrap_or_else(|| Value::Object(Map::new()));
-    let crop = pick_best_seed(&seeds_value).ok_or("没有可种的种子，请先到商店购买")?;
-
-    // 扣减种子
-    {
-        let seeds = obj
-            .entry("seeds".to_string())
-            .or_insert(Value::Object(Map::new()));
-        if let Some(seeds_obj) = seeds.as_object_mut() {
-            let prev = seeds_obj.get(&crop).and_then(|v| v.as_u64()).unwrap_or(0);
-            seeds_obj.insert(crop.clone(), Value::from(prev.saturating_sub(1)));
+    match rule {
+        PlotUnlockRule::Default => {}
+        PlotUnlockRule::Coins(price) => {
+            let coins = obj.get("coins").and_then(|v| v.as_u64()).unwrap_or(0);
+            if coins < price {
+                return Err(format!("金币不足，解锁该土地需要 {} 金币", price));
+            }
+            obj.insert("coins".to_string(), Value::from(coins - price));
         }
-    }
-
-    // 写入种植信息
-    {
-        let plots = obj
-            .entry("plots".to_string())
-            .or_insert(Value::Array(vec![]));
-        if let Some(arr) = plots.as_array_mut() {
-            if (plot_id as usize) < arr.len() {
-                arr[plot_id as usize] = json!({
-                    "id": plot_id,
-                    "crop": crop,
-                    "progress": 0,
-                    "plantedAt": now_iso_utc(),
-                    "locked": false
-                });
+        PlotUnlockRule::Achievement(achievement_id) => {
+            let unlocked = obj
+                .get("achievements")
+                .and_then(|a| a.get(achievement_id))
+                .and_then(|v| v.get("unlocked"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !unlocked {
+                return Err(format!(
+                    "未达成解锁条件：{}",
+                    unlock_requirement_label(achievement_id)
+                ));
             }
         }
     }
 
-    // 更新种植统计 + 检查成就
-    update_achievement_stats(&mut data, "plant", "", 0);
-    let unlocked = check_and_unlock_achievements(&mut data);
+    // 解锁：与旧实现一致，替换为空地（保留 locked: false）
+    {
+        let plots = obj
+            .get_mut("plots")
+            .and_then(|v| v.as_array_mut())
+            .ok_or("plots 不是数组")?;
+        let plot = plots.get_mut(plot_id as usize).ok_or("土地不存在")?;
+        *plot = json!({
+            "id": plot_id,
+            "crop": null,
+            "progress": 0,
+            "plantedAt": null,
+            "locked": false
+        });
+    }
 
-    data_manager::write_garden_data(&app, &data)?;
-
-    Ok(json!({
-        "success": true,
-        "crop": crop,
-        "gardenData": data,
-        "unlockedAchievements": unlocked.iter().map(|c| achievement_to_json(c)).collect::<Vec<_>>()
-    }))
+    Ok(true)
 }
 
-/// 收获：将指定土地的作物收获
-/// 参照旧版 gardenHarvest：
-/// 1. 成熟判断 progress >= growTime
-/// 2. crops[crop] += 1
-/// 3. 金币 += value / 2（向下取整，非 sellPrice）
-/// 4. 清空土地
-/// 5. 更新 achievementStats: harvest +1, coins +reward, 触发成就
-#[tauri::command]
-pub async fn garden_harvest(app: AppHandle, plot_id: u32) -> Result<Value, String> {
-    let mut data = data_manager::read_garden_data(&app)?;
+// ===== 可复用的纯逻辑（命令与并发单测共用，内部不取锁）=====
+
+/// 收获指定土地（纯函数）：校验成熟 → crops[crop]+1 → 金币 += value/2 → 清空土地
+/// → 更新成就统计并检查成就。返回 `(crop, reward, 新解锁成就)`。
+pub fn apply_harvest(
+    data: &mut Value,
+    plot_id: u32,
+) -> Result<(String, u64, Vec<AchievementCfg>), String> {
     let obj = data.as_object_mut().ok_or("garden data 不是对象")?;
 
     // 读取 plot 信息
@@ -761,30 +687,20 @@ pub async fn garden_harvest(app: AppHandle, plot_id: u32) -> Result<Value, Strin
     }
 
     // 更新成就统计：harvest +1（带 cropKey 入 cropTypesCollected）, coins +reward
-    update_achievement_stats(&mut data, "harvest", &crop, 0);
-    update_achievement_stats(&mut data, "coins", "", reward);
+    update_achievement_stats(data, "harvest", &crop, 0);
+    update_achievement_stats(data, "coins", "", reward);
 
     // 检查成就
-    let unlocked = check_and_unlock_achievements(&mut data);
+    let unlocked = check_and_unlock_achievements(data);
 
-    data_manager::write_garden_data(&app, &data)?;
-
-    Ok(json!({
-        "success": true,
-        "gardenData": data,
-        "unlockedAchievements": unlocked.iter().map(|c| achievement_to_json(c)).collect::<Vec<_>>()
-    }))
+    Ok((crop, reward, unlocked))
 }
 
-/// 一键全收：收获所有成熟且非枯萎的作物（v3 设计，Phase B 补齐）
-///
-/// 逐株复用 garden_harvest 的收获规则（crops+1 / 金币 += value/2 / 清空土地 /
-/// 成就统计 harvest+1 + coins），无成熟作物时返回空 harvested（success 仍为 true）。
-/// 返回 { success, harvested: [{crop,name,icon,count}], totalCoins, gardenData, unlockedAchievements }。
-#[tauri::command]
-pub async fn garden_harvest_all(app: AppHandle) -> Result<Value, String> {
-    let mut data = data_manager::read_garden_data(&app)?;
-
+/// 一键全收（纯函数）：收获所有成熟且非枯萎的作物，
+/// 返回 `(按作物聚合的 harvested JSON, 总金币, 新解锁成就)`。
+pub fn apply_harvest_all(
+    data: &mut Value,
+) -> Result<(Vec<Value>, u64, Vec<AchievementCfg>), String> {
     // 收集所有成熟且非枯萎的 (plot_id, crop)（只读借用）
     let mut to_harvest: Vec<(u32, String)> = Vec::new();
     {
@@ -811,7 +727,7 @@ pub async fn garden_harvest_all(app: AppHandle) -> Result<Value, String> {
         }
     }
 
-    // 逐株收获（obj 作用域限定在此块内，避免与后续 data 统计冲突）
+    // 逐株收获
     let mut harvested_crops: Vec<String> = Vec::new();
     let mut total_coins: u64 = 0;
     {
@@ -855,13 +771,11 @@ pub async fn garden_harvest_all(app: AppHandle) -> Result<Value, String> {
 
     // 成就统计（循环后统一更新，避免 obj 借用冲突）
     for crop in &harvested_crops {
-        update_achievement_stats(&mut data, "harvest", crop, 0);
+        update_achievement_stats(data, "harvest", crop, 0);
     }
-    update_achievement_stats(&mut data, "coins", "", total_coins);
+    update_achievement_stats(data, "coins", "", total_coins);
 
-    let unlocked = check_and_unlock_achievements(&mut data);
-
-    data_manager::write_garden_data(&app, &data)?;
+    let unlocked = check_and_unlock_achievements(data);
 
     // 聚合 harvested
     let mut harvested_map: Vec<(String, u64)> = Vec::new();
@@ -886,13 +800,339 @@ pub async fn garden_harvest_all(app: AppHandle) -> Result<Value, String> {
         })
         .collect::<Vec<_>>();
 
-    Ok(json!({
-        "success": true,
-        "harvested": harvested,
-        "totalCoins": total_coins,
-        "gardenData": data,
-        "unlockedAchievements": unlocked.iter().map(|c| achievement_to_json(c)).collect::<Vec<_>>()
-    }))
+    Ok((harvested, total_coins, unlocked))
+}
+
+/// 累加专注分钟并检查/解锁专注类成就（纯函数，`garden_update_focus` 与并发测试复用）。
+pub fn apply_focus_minutes(data: &mut Value, minutes: u32) -> Vec<AchievementCfg> {
+    update_achievement_stats(data, "focus", "", minutes as u64);
+    check_and_unlock_achievements(data)
+}
+
+/// 购买种子（纯函数，`garden_buy` 与并发测试复用）：
+/// 价格取后端 `CropCfg.seed_price`（忽略前端传价），金币足够则扣款并增加种子。
+pub fn apply_buy(data: &mut Value, item: &str, quantity: u64) -> Result<(), String> {
+    let obj = data.as_object_mut().ok_or("garden data 不是对象")?;
+    let cfg = crop_cfg(item).ok_or_else(|| format!("未知作物类型: {}", item))?;
+    let total_price = cfg.seed_price.saturating_mul(quantity);
+
+    let coins = obj.get("coins").and_then(|v| v.as_u64()).unwrap_or(0);
+    if coins < total_price {
+        return Err("金币不足".to_string());
+    }
+
+    // 扣金币
+    obj.insert("coins".to_string(), Value::from(coins - total_price));
+
+    // 加种子
+    let seeds = obj
+        .entry("seeds".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Some(seeds_obj) = seeds.as_object_mut() {
+        let prev = seeds_obj.get(item).and_then(|v| v.as_u64()).unwrap_or(0);
+        seeds_obj.insert(item.to_string(), Value::from(prev + quantity));
+    }
+
+    Ok(())
+}
+
+/// 出售作物（纯函数，`garden_sell` 与并发测试复用）：
+/// 价格取后端 `CropCfg.sell_price`（忽略前端传价），数量足够则扣作物、加金币、
+/// 累计 `totalCoinsEarned` 并检查成就。返回 `(售价合计, 新解锁成就)`。
+pub fn apply_sell(
+    data: &mut Value,
+    item: &str,
+    quantity: u64,
+) -> Result<(u64, Vec<AchievementCfg>), String> {
+    let obj = data.as_object_mut().ok_or("garden data 不是对象")?;
+    let cfg = crop_cfg(item).ok_or_else(|| format!("未知作物类型: {}", item))?;
+
+    // 检查作物数量
+    let current = obj
+        .get("crops")
+        .and_then(|v| v.as_object())
+        .and_then(|c| c.get(item))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if current < quantity {
+        return Err("作物数量不足".to_string());
+    }
+
+    // 扣作物
+    let total_price = cfg.sell_price.saturating_mul(quantity);
+    {
+        let crops = obj
+            .entry("crops".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(crops_obj) = crops.as_object_mut() {
+            let new_count = current - quantity;
+            if new_count == 0 {
+                crops_obj.remove(item);
+            } else {
+                crops_obj.insert(item.to_string(), Value::from(new_count));
+            }
+        }
+    }
+
+    // 加金币
+    let prev_coins = obj.get("coins").and_then(|v| v.as_u64()).unwrap_or(0);
+    obj.insert("coins".to_string(), Value::from(prev_coins + total_price));
+
+    // 更新成就统计 + 检查成就
+    update_achievement_stats(data, "coins", "", total_price);
+    let unlocked = check_and_unlock_achievements(data);
+
+    Ok((total_price, unlocked))
+}
+
+/// 将新解锁成就配置列表序列化为前端期望的 JSON 数组
+fn achievements_to_json(list: &[AchievementCfg]) -> Vec<Value> {
+    list.iter().map(achievement_to_json).collect()
+}
+
+/// 菜园子写命令统一事务入口：持有全局写事务锁，完成整段「read → 闭包修改 → write」。
+///
+/// 闭包返回 `(结果, 是否写回)`；返回 `Err` 时不写回（与旧实现一致）。
+/// 持锁期间闭包内只能调用纯逻辑 helper，禁止调用其它菜园子命令或 `with_garden*`（避免重入死锁）。
+async fn with_garden<T, F>(app: &AppHandle, f: F) -> Result<T, String>
+where
+    F: FnOnce(&mut Value) -> Result<(T, bool), String>,
+{
+    data_manager::with_garden_data(app, f).await
+}
+
+// ===== 命令 =====
+
+/// 读取菜园子数据
+#[tauri::command]
+pub async fn garden_read(app: AppHandle) -> Result<Value, String> {
+    data_manager::read_garden_data(&app)
+}
+
+/// 写入菜园子数据
+#[tauri::command]
+pub async fn garden_write(app: AppHandle, data: Value) -> Result<(), String> {
+    // 整体覆盖写入也走同一把写事务锁，避免与正在进行的读改写命令互相踩踏
+    with_garden(&app, |current| {
+        *current = data;
+        Ok(((), true))
+    })
+    .await
+}
+
+/// 种植：在指定土地种植作物
+/// 参照旧版 gardenPlant：
+/// 1. 检查种子数量（seeds[crop] > 0）
+/// 2. 检查土地锁定状态（plot.locked）
+/// 3. 检查土地是否已有作物（plot.crop 不为 null）
+/// 4. 扣减种子，写入 plots[plot_id] = {crop, progress: 0, plantedAt: ISO时间}
+/// 5. 更新 achievementStats.totalPlantCount +1，触发成就
+#[tauri::command]
+pub async fn garden_plant(app: AppHandle, plot_id: u32, crop: String) -> Result<Value, String> {
+    with_garden(&app, |data| {
+        let obj = data.as_object_mut().ok_or("garden data 不是对象")?;
+
+        // 校验作物类型
+        if crop_cfg(&crop).is_none() {
+            return Err(format!("未知作物类型: {}", crop));
+        }
+
+        // 检查种子数量
+        let seed_count = obj
+            .get("seeds")
+            .and_then(|v| v.as_object())
+            .and_then(|s| s.get(&crop))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if seed_count == 0 {
+            return Err("种子不足".to_string());
+        }
+
+        // 检查土地状态（锁定 / 已有作物）
+        let (locked, has_crop) = {
+            let plots = obj
+                .get("plots")
+                .and_then(|v| v.as_array())
+                .ok_or("plots 不是数组")?;
+            if plot_id as usize >= plots.len() {
+                return Err("土地不存在".to_string());
+            }
+            let plot = &plots[plot_id as usize];
+            let locked = plot.get("locked").and_then(|v| v.as_bool()).unwrap_or(false);
+            let has_crop = plot.get("crop").and_then(|v| v.as_str()).is_some();
+            (locked, has_crop)
+        };
+        if locked {
+            return Err("土地未解锁".to_string());
+        }
+        if has_crop {
+            return Err("土地上已有作物".to_string());
+        }
+
+        // 扣减种子
+        {
+            let seeds = obj
+                .entry("seeds".to_string())
+                .or_insert(Value::Object(Map::new()));
+            if let Some(seeds_obj) = seeds.as_object_mut() {
+                seeds_obj.insert(crop.clone(), Value::from(seed_count - 1));
+            }
+        }
+
+        // 写入种植信息（保留 locked: false，与旧版隐性字段一致）
+        {
+            let plots = obj
+                .entry("plots".to_string())
+                .or_insert(Value::Array(vec![]));
+            if let Some(arr) = plots.as_array_mut() {
+                if (plot_id as usize) < arr.len() {
+                    arr[plot_id as usize] = json!({
+                        "id": plot_id,
+                        "crop": crop,
+                        "progress": 0,
+                        "plantedAt": now_iso_utc(),
+                        "locked": false
+                    });
+                }
+            }
+        }
+
+        // 更新种植统计 + 检查成就
+        update_achievement_stats(data, "plant", "", 0);
+        let unlocked = check_and_unlock_achievements(data);
+
+        // 返回 GardenOperationResult 形状，与前端 applyResult 期望一致
+        Ok((json!({
+            "success": true,
+            "gardenData": &*data,
+            "unlockedAchievements": achievements_to_json(&unlocked)
+        }), true))
+    })
+    .await
+}
+
+/// 快捷种植：在指定空地直接种下"最优种子"（v3 设计，Phase B 补齐）
+///
+/// 推荐算法：按作物价值降序（CROP_CONFIG 升序排列 → 反向遍历），取库存中第一个
+/// 数量 > 0 的种子。隔离架构下菜园子不反问时钟，"预计剩余专注时间内成熟"由
+/// 用户自行判断（长按仍可打开轮盘自选）。
+/// 返回 GardenOperationResult 形状 + `crop` 字段（实际种下的作物 key）。
+#[tauri::command]
+pub async fn garden_plant_quick(app: AppHandle, plot_id: u32) -> Result<Value, String> {
+    with_garden(&app, |data| {
+        let obj = data.as_object_mut().ok_or("garden data 不是对象")?;
+
+        // 校验土地状态（锁定 / 已有作物 / 枯萎）
+        {
+            let plots = obj
+                .get("plots")
+                .and_then(|v| v.as_array())
+                .ok_or("plots 不是数组")?;
+            if plot_id as usize >= plots.len() {
+                return Err("土地不存在".to_string());
+            }
+            let plot = &plots[plot_id as usize];
+            if plot.get("locked").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return Err("土地未解锁".to_string());
+            }
+            if plot.get("crop").and_then(|v| v.as_str()).is_some() {
+                return Err("土地上已有作物".to_string());
+            }
+            if plot.get("wilted").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return Err("作物枯萎中，完成一个番茄钟救活".to_string());
+            }
+        }
+
+        // 推荐最优种子：库存中价值最高的作物
+        let seeds_value = obj
+            .get("seeds")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        let crop = pick_best_seed(&seeds_value).ok_or("没有可种的种子，请先到商店购买")?;
+
+        // 扣减种子
+        {
+            let seeds = obj
+                .entry("seeds".to_string())
+                .or_insert(Value::Object(Map::new()));
+            if let Some(seeds_obj) = seeds.as_object_mut() {
+                let prev = seeds_obj.get(&crop).and_then(|v| v.as_u64()).unwrap_or(0);
+                seeds_obj.insert(crop.clone(), Value::from(prev.saturating_sub(1)));
+            }
+        }
+
+        // 写入种植信息
+        {
+            let plots = obj
+                .entry("plots".to_string())
+                .or_insert(Value::Array(vec![]));
+            if let Some(arr) = plots.as_array_mut() {
+                if (plot_id as usize) < arr.len() {
+                    arr[plot_id as usize] = json!({
+                        "id": plot_id,
+                        "crop": crop,
+                        "progress": 0,
+                        "plantedAt": now_iso_utc(),
+                        "locked": false
+                    });
+                }
+            }
+        }
+
+        // 更新种植统计 + 检查成就
+        update_achievement_stats(data, "plant", "", 0);
+        let unlocked = check_and_unlock_achievements(data);
+
+        Ok((json!({
+            "success": true,
+            "crop": crop,
+            "gardenData": &*data,
+            "unlockedAchievements": achievements_to_json(&unlocked)
+        }), true))
+    })
+    .await
+}
+
+/// 收获：将指定土地的作物收获
+/// 参照旧版 gardenHarvest：
+/// 1. 成熟判断 progress >= growTime
+/// 2. crops[crop] += 1
+/// 3. 金币 += value / 2（向下取整，非 sellPrice）
+/// 4. 清空土地
+/// 5. 更新 achievementStats: harvest +1, coins +reward, 触发成就
+#[tauri::command]
+pub async fn garden_harvest(app: AppHandle, plot_id: u32) -> Result<Value, String> {
+    with_garden(&app, |data| {
+        let (_crop, _reward, unlocked) = apply_harvest(data, plot_id)?;
+
+        Ok((json!({
+            "success": true,
+            "gardenData": &*data,
+            "unlockedAchievements": achievements_to_json(&unlocked)
+        }), true))
+    })
+    .await
+}
+
+/// 一键全收：收获所有成熟且非枯萎的作物（v3 设计，Phase B 补齐）
+///
+/// 逐株复用 garden_harvest 的收获规则（crops+1 / 金币 += value/2 / 清空土地 /
+/// 成就统计 harvest+1 + coins），无成熟作物时返回空 harvested（success 仍为 true）。
+/// 返回 { success, harvested: [{crop,name,icon,count}], totalCoins, gardenData, unlockedAchievements }。
+#[tauri::command]
+pub async fn garden_harvest_all(app: AppHandle) -> Result<Value, String> {
+    with_garden(&app, |data| {
+        let (harvested, total_coins, unlocked) = apply_harvest_all(data)?;
+
+        Ok((json!({
+            "success": true,
+            "harvested": harvested,
+            "totalCoins": total_coins,
+            "gardenData": &*data,
+            "unlockedAchievements": achievements_to_json(&unlocked)
+        }), true))
+    })
+    .await
 }
 
 /// 购买种子
@@ -911,36 +1151,17 @@ pub async fn garden_buy(
     let _ = price; // 忽略前端传入的价格，使用后端 CropCfg
     let quantity = quantity.unwrap_or(1).max(1) as u64;
 
-    let mut data = data_manager::read_garden_data(&app)?;
-    let obj = data.as_object_mut().ok_or("garden data 不是对象")?;
+    with_garden(&app, |data| {
+        apply_buy(data, &item, quantity)?;
 
-    let cfg = crop_cfg(&item).ok_or_else(|| format!("未知作物类型: {}", item))?;
-    let total_price = cfg.seed_price.saturating_mul(quantity);
-
-    let coins = obj.get("coins").and_then(|v| v.as_u64()).unwrap_or(0);
-    if coins < total_price {
-        return Err("金币不足".to_string());
-    }
-
-    // 扣金币
-    obj.insert("coins".to_string(), Value::from(coins - total_price));
-
-    // 加种子
-    let seeds = obj
-        .entry("seeds".to_string())
-        .or_insert_with(|| Value::Object(Map::new()));
-    if let Some(seeds_obj) = seeds.as_object_mut() {
-        let prev = seeds_obj.get(&item).and_then(|v| v.as_u64()).unwrap_or(0);
-        seeds_obj.insert(item.clone(), Value::from(prev + quantity));
-    }
-
-    data_manager::write_garden_data(&app, &data)?;
-    // 返回 GardenOperationResult 形状
-    Ok(json!({
-        "success": true,
-        "gardenData": data,
-        "unlockedAchievements": []
-    }))
+        // 返回 GardenOperationResult 形状
+        Ok((json!({
+            "success": true,
+            "gardenData": &*data,
+            "unlockedAchievements": []
+        }), true))
+    })
+    .await
 }
 
 /// 出售作物
@@ -960,53 +1181,16 @@ pub async fn garden_sell(
     let _ = price; // 忽略前端传入的价格
     let quantity = quantity.unwrap_or(1).max(1) as u64;
 
-    let mut data = data_manager::read_garden_data(&app)?;
-    let obj = data.as_object_mut().ok_or("garden data 不是对象")?;
+    with_garden(&app, |data| {
+        let (_total_price, unlocked) = apply_sell(data, &item, quantity)?;
 
-    let cfg = crop_cfg(&item).ok_or_else(|| format!("未知作物类型: {}", item))?;
-
-    // 检查作物数量
-    let current = obj
-        .get("crops")
-        .and_then(|v| v.as_object())
-        .and_then(|c| c.get(&item))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    if current < quantity {
-        return Err("作物数量不足".to_string());
-    }
-
-    // 扣作物
-    let total_price = cfg.sell_price.saturating_mul(quantity);
-    {
-        let crops = obj
-            .entry("crops".to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Some(crops_obj) = crops.as_object_mut() {
-            let new_count = current - quantity;
-            if new_count == 0 {
-                crops_obj.remove(&item);
-            } else {
-                crops_obj.insert(item.clone(), Value::from(new_count));
-            }
-        }
-    }
-
-    // 加金币
-    let prev_coins = obj.get("coins").and_then(|v| v.as_u64()).unwrap_or(0);
-    obj.insert("coins".to_string(), Value::from(prev_coins + total_price));
-
-    // 更新成就统计 + 检查成就
-    update_achievement_stats(&mut data, "coins", "", total_price);
-    let unlocked = check_and_unlock_achievements(&mut data);
-
-    data_manager::write_garden_data(&app, &data)?;
-
-    Ok(json!({
-        "success": true,
-        "gardenData": data,
-        "unlockedAchievements": unlocked.iter().map(|c| achievement_to_json(c)).collect::<Vec<_>>()
-    }))
+        Ok((json!({
+            "success": true,
+            "gardenData": &*data,
+            "unlockedAchievements": achievements_to_json(&unlocked)
+        }), true))
+    })
+    .await
 }
 
 /// 一键出售所有作物
@@ -1016,94 +1200,88 @@ pub async fn garden_sell(
 /// - 更新 achievementStats.coins += totalCoins，触发成就
 #[tauri::command]
 pub async fn garden_sell_all(app: AppHandle) -> Result<Value, String> {
-    let mut data = data_manager::read_garden_data(&app)?;
-    let obj = data.as_object_mut().ok_or("garden data 不是对象")?;
+    with_garden(&app, |data| {
+        let obj = data.as_object_mut().ok_or("garden data 不是对象")?;
 
-    let mut total_coins: u64 = 0;
-    let mut total_items: u64 = 0;
+        let mut total_coins: u64 = 0;
+        let mut total_items: u64 = 0;
 
-    // 先收集要清零的项，避免在迭代中修改
-    let to_clear: Vec<(String, u64)> = {
-        let crops = obj
-            .get("crops")
-            .and_then(|v| v.as_object())
-            .ok_or("crops 字段不是对象")?;
-        let mut list = vec![];
-        for (key, val) in crops.iter() {
-            let count = val.as_u64().unwrap_or(0);
-            if count > 0 {
-                if let Some(cfg) = crop_cfg(key) {
-                    total_coins += cfg.sell_price * count;
-                    total_items += count;
-                    list.push((key.clone(), count));
+        // 先收集要清零的项，避免在迭代中修改
+        let to_clear: Vec<(String, u64)> = {
+            let crops = obj
+                .get("crops")
+                .and_then(|v| v.as_object())
+                .ok_or("crops 字段不是对象")?;
+            let mut list = vec![];
+            for (key, val) in crops.iter() {
+                let count = val.as_u64().unwrap_or(0);
+                if count > 0 {
+                    if let Some(cfg) = crop_cfg(key) {
+                        total_coins += cfg.sell_price * count;
+                        total_items += count;
+                        list.push((key.clone(), count));
+                    }
                 }
             }
+            list
+        };
+
+        if total_items == 0 {
+            return Ok((json!({
+                "success": false,
+                "gardenData": &*data,
+                "totalCoins": 0,
+                "totalItems": 0,
+                "unlockedAchievements": []
+            }), false));
         }
-        list
-    };
 
-    if total_items == 0 {
-        return Ok(json!({
-            "success": false,
-            "gardenData": data,
-            "totalCoins": 0,
-            "totalItems": 0,
-            "unlockedAchievements": []
-        }));
-    }
-
-    // 清零 crops
-    if let Some(crops) = obj.get_mut("crops").and_then(|v| v.as_object_mut()) {
-        for (key, _) in &to_clear {
-            crops.insert(key.clone(), Value::from(0));
+        // 清零 crops
+        if let Some(crops) = obj.get_mut("crops").and_then(|v| v.as_object_mut()) {
+            for (key, _) in &to_clear {
+                crops.insert(key.clone(), Value::from(0));
+            }
         }
-    }
 
-    // 加金币
-    let prev_coins = obj.get("coins").and_then(|v| v.as_u64()).unwrap_or(0);
-    obj.insert("coins".to_string(), Value::from(prev_coins + total_coins));
+        // 加金币
+        let prev_coins = obj.get("coins").and_then(|v| v.as_u64()).unwrap_or(0);
+        obj.insert("coins".to_string(), Value::from(prev_coins + total_coins));
 
-    // 更新成就统计 + 检查成就
-    update_achievement_stats(&mut data, "coins", "", total_coins);
-    let unlocked = check_and_unlock_achievements(&mut data);
+        // 更新成就统计 + 检查成就
+        update_achievement_stats(data, "coins", "", total_coins);
+        let unlocked = check_and_unlock_achievements(data);
 
-    data_manager::write_garden_data(&app, &data)?;
-
-    Ok(json!({
-        "success": true,
-        "gardenData": data,
-        "totalCoins": total_coins,
-        "totalItems": total_items,
-        "unlockedAchievements": unlocked.iter().map(|c| achievement_to_json(c)).collect::<Vec<_>>()
-    }))
+        Ok((json!({
+            "success": true,
+            "gardenData": &*data,
+            "totalCoins": total_coins,
+            "totalItems": total_items,
+            "unlockedAchievements": achievements_to_json(&unlocked)
+        }), true))
+    })
+    .await
 }
 
 /// 解锁土地
-/// 参照旧版 gardenUnlockPlot：设置 locked = false（而非仅改 state）
+///
+/// 按 [`PLOT_UNLOCK_CONFIG`] 校验解锁条件：
+/// - 金币地：金币足够才解锁并扣除对应金币（不足返回 `金币不足…`）；
+/// - 成就地：对应成就已解锁才放行（未达成返回 `未达成解锁条件…`）；
+/// - 已解锁的土地重复调用为幂等（不扣款、不清除已有作物）。
+///
+/// 校验、扣款与解锁写回在同一把菜园子写事务锁内原子完成。
 #[tauri::command]
 pub async fn garden_unlock(app: AppHandle, plot_id: u32) -> Result<Value, String> {
-    let mut data = data_manager::read_garden_data(&app)?;
-    let obj = data.as_object_mut().ok_or("garden data 不是对象")?;
-
-    if let Some(plots) = obj.get_mut("plots").and_then(|v| v.as_array_mut()) {
-        if (plot_id as usize) < plots.len() {
-            plots[plot_id as usize] = json!({
-                "id": plot_id,
-                "crop": null,
-                "progress": 0,
-                "plantedAt": null,
-                "locked": false
-            });
-        }
-    }
-
-    data_manager::write_garden_data(&app, &data)?;
-    // 返回 GardenOperationResult 形状
-    Ok(json!({
-        "success": true,
-        "gardenData": data,
-        "unlockedAchievements": []
-    }))
+    with_garden(&app, |data| {
+        let changed = apply_unlock(data, plot_id)?;
+        // 返回 GardenOperationResult 形状
+        Ok((json!({
+            "success": true,
+            "gardenData": &*data,
+            "unlockedAchievements": []
+        }), changed))
+    })
+    .await
 }
 
 /// 签到
@@ -1115,10 +1293,17 @@ pub async fn garden_unlock(app: AppHandle, plot_id: u32) -> Result<Value, String
 /// - 周六随机种子：从 CROP_CONFIG 5 种均匀抽 1 颗
 /// - 更新 achievementStats.coins，触发 signin7/30/100 成就
 /// 返回 { success, gardenData, rewards, unlockedAchievements }
+///
+/// 并发：整段「读 → 改 → 写」持有菜园子全局写事务锁（`lock_garden_rmw`），
+/// 与其它 `with_garden` 命令互斥，避免签到与同时进行的生长/收获/计时写入互相覆盖。
 #[tauri::command]
 pub async fn garden_signin(app: AppHandle) -> Result<Value, String> {
     let date = today_date_string();
     let yesterday = date_string_offset(-1);
+
+    // 串行化整段 read→modify→write：与 data_manager::with_garden_file 共用同一把事务锁。
+    // 注意：本函数体不得再调用 with_garden* / lock_garden_rmw（会重入死锁）。
+    let _garden_guard = data_manager::lock_garden_rmw().await;
     let mut data = data_manager::read_garden_data(&app)?;
 
     let obj = data
@@ -1285,18 +1470,16 @@ pub async fn garden_signin(app: AppHandle) -> Result<Value, String> {
 /// 参照旧版 gardenUpdateFocusMinutes：只更新 achievementStats.totalFocusMinutes，不动 plots
 #[tauri::command]
 pub async fn garden_update_focus(app: AppHandle, minutes: u32) -> Result<Value, String> {
-    let mut data = data_manager::read_garden_data(&app)?;
+    with_garden(&app, |data| {
+        let unlocked = apply_focus_minutes(data, minutes);
 
-    update_achievement_stats(&mut data, "focus", "", minutes as u64);
-    let unlocked = check_and_unlock_achievements(&mut data);
-
-    data_manager::write_garden_data(&app, &data)?;
-
-    Ok(json!({
-        "success": true,
-        "gardenData": data,
-        "unlockedAchievements": unlocked.iter().map(|c| achievement_to_json(c)).collect::<Vec<_>>()
-    }))
+        Ok((json!({
+            "success": true,
+            "gardenData": &*data,
+            "unlockedAchievements": achievements_to_json(&unlocked)
+        }), true))
+    })
+    .await
 }
 
 /// 惩罚核心逻辑（纯函数，便于单元测试）
@@ -1415,16 +1598,13 @@ pub fn apply_punishment(data: &mut Value) -> Value {
 pub async fn garden_punishment(app: AppHandle, loss_amount: u32) -> Result<Value, String> {
     let _ = loss_amount;
 
-    let mut data = data_manager::read_garden_data(&app)?;
-
-    let result = apply_punishment(&mut data);
-
-    let has_loss = result.get("hasLoss").and_then(|v| v.as_bool()).unwrap_or(false);
-    if has_loss {
-        data_manager::write_garden_data(&app, &data)?;
-    }
-
-    Ok(result)
+    with_garden(&app, |data| {
+        let result = apply_punishment(data);
+        let has_loss = result.get("hasLoss").and_then(|v| v.as_bool()).unwrap_or(false);
+        // 无损失时不落盘（与旧实现一致）
+        Ok((result, has_loss))
+    })
+    .await
 }
 
 /// 解锁隐藏彩蛋成就（幂等，纯函数，便于单元测试）
@@ -1485,33 +1665,35 @@ pub fn try_unlock_easteregg(data: &mut Value) -> bool {
 /// 返回 { success, alreadyUnlocked, gardenData, unlockedAchievements }
 #[tauri::command]
 pub async fn garden_unlock_easteregg(app: AppHandle) -> Result<Value, String> {
-    let mut data = data_manager::read_garden_data(&app)?;
+    let (newly_unlocked, response) = with_garden(&app, |data| {
+        let newly_unlocked = try_unlock_easteregg(data);
 
-    let newly_unlocked = try_unlock_easteregg(&mut data);
+        let cfg = ACHIEVEMENT_CONFIG
+            .iter()
+            .find(|c| c.id == "easteregg")
+            .map(achievement_to_json);
+
+        let response = json!({
+            "success": newly_unlocked,
+            "alreadyUnlocked": !newly_unlocked,
+            "gardenData": &*data,
+            "unlockedAchievements": if newly_unlocked {
+                cfg.into_iter().collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            }
+        });
+
+        // 新解锁才写回；已解锁幂等不落盘
+        Ok(((newly_unlocked, response), newly_unlocked))
+    })
+    .await?;
 
     if newly_unlocked {
-        data_manager::write_garden_data(&app, &data)?;
         notify_garden_refresh(&app);
     }
 
-    let cfg = ACHIEVEMENT_CONFIG
-        .iter()
-        .find(|c| c.id == "easteregg")
-        .map(|c| achievement_to_json(c));
-
-    Ok(json!({
-        "success": newly_unlocked,
-        "alreadyUnlocked": !newly_unlocked,
-        "gardenData": data,
-        "unlockedAchievements": if newly_unlocked {
-            match cfg {
-                Some(c) => vec![c],
-                None => vec![],
-            }
-        } else {
-            vec![]
-        }
-    }))
+    Ok(response)
 }
 
 /// 记录一次专注会话结果（纯函数，便于单元测试）
@@ -1627,20 +1809,23 @@ pub fn record_focus_completion(data: &mut Value, completed: bool) -> Value {
 /// 返回 GardenOperationResult 形状 + combo / revivedCount 信息
 #[tauri::command]
 pub async fn garden_record_focus(app: AppHandle, completed: bool) -> Result<Value, String> {
-    let mut data = data_manager::read_garden_data(&app)?;
+    let response = with_garden(&app, |data| {
+        let info = record_focus_completion(data, completed);
 
-    let info = record_focus_completion(&mut data, completed);
+        Ok((json!({
+            "success": true,
+            "gardenData": &*data,
+            "combo": info.get("combo"),
+            "revivedCount": info.get("revivedCount"),
+            "unlockedAchievements": []
+        }), true))
+    })
+    .await?;
 
-    data_manager::write_garden_data(&app, &data)?;
+    // 广播放在事务锁外，避免事件监听方回调触发新的写命令时形成等待环
     notify_garden_refresh(&app);
 
-    Ok(json!({
-        "success": true,
-        "gardenData": data,
-        "combo": info.get("combo"),
-        "revivedCount": info.get("revivedCount"),
-        "unlockedAchievements": []
-    }))
+    Ok(response)
 }
 
 /// 每日生长配额上限（分钟）：超过后当天不再生长（v3 定稿：防过度专注）
@@ -1695,7 +1880,7 @@ pub fn apply_growth(data: &mut Value, minutes: u32) -> Value {
     // 本次实际可生长分钟 = min(minutes, 剩余配额)
     let remaining = DAILY_GROWTH_CAP_MINUTES - used;
     let effective_minutes = (minutes as u64).min(remaining);
-    let mut capped = effective_minutes < minutes as u64;
+    let capped = effective_minutes < minutes as u64;
 
     // ===== 阶段 2：计算连击加成（只读）=====
     let combo_active = data
@@ -1753,20 +1938,23 @@ pub fn apply_growth(data: &mut Value, minutes: u32) -> Value {
 /// - 不带成就检查（与旧版一致）
 #[tauri::command]
 pub async fn garden_grow(app: AppHandle, minutes: u32) -> Result<Value, String> {
-    let mut data = data_manager::read_garden_data(&app)?;
+    let response = with_garden(&app, |data| {
+        let info = apply_growth(data, minutes);
 
-    let info = apply_growth(&mut data, minutes);
+        // 返回 GardenOperationResult 形状（前端 applyResult 期望 success 字段）
+        Ok((json!({
+            "success": true,
+            "gardenData": &*data,
+            "growthApplied": info.get("growthApplied"),
+            "capped": info.get("capped"),
+            "unlockedAchievements": []
+        }), true))
+    })
+    .await?;
 
-    data_manager::write_garden_data(&app, &data)?;
     notify_garden_refresh(&app);
-    // 返回 GardenOperationResult 形状（前端 applyResult 期望 success 字段）
-    Ok(json!({
-        "success": true,
-        "gardenData": data,
-        "growthApplied": info.get("growthApplied"),
-        "capped": info.get("capped"),
-        "unlockedAchievements": []
-    }))
+
+    Ok(response)
 }
 
 // ===== 段位 / 微黄 / 解锁（v3 隔离架构：打开窗口时计算）=====
@@ -1985,20 +2173,19 @@ pub fn check_garden_state(data: &mut Value) -> Value {
 /// 返回 GardenOperationResult 形状 + tier/languish/unlocks
 #[tauri::command]
 pub async fn garden_check_state(app: AppHandle) -> Result<Value, String> {
-    let mut data = data_manager::read_garden_data(&app)?;
+    with_garden(&app, |data| {
+        let info = check_garden_state(data);
 
-    let info = check_garden_state(&mut data);
-
-    data_manager::write_garden_data(&app, &data)?;
-
-    Ok(json!({
-        "success": true,
-        "gardenData": data,
-        "tier": info.get("tier"),
-        "languish": info.get("languish"),
-        "unlocks": info.get("unlocks"),
-        "unlockedAchievements": []
-    }))
+        Ok((json!({
+            "success": true,
+            "gardenData": &*data,
+            "tier": info.get("tier"),
+            "languish": info.get("languish"),
+            "unlocks": info.get("unlocks"),
+            "unlockedAchievements": []
+        }), true))
+    })
+    .await
 }
 
 /// 留种繁殖：1 作物 → 1 种子（HayDay 式，作物变作物）
@@ -2015,53 +2202,54 @@ pub async fn garden_seed_from_crop(
         return Err(format!("未知作物类型: {}", crop));
     }
 
-    let mut data = data_manager::read_garden_data(&app)?;
-    let obj = data.as_object_mut().ok_or("garden data 不是对象")?;
+    with_garden(&app, |data| {
+        let obj = data.as_object_mut().ok_or("garden data 不是对象")?;
 
-    // 检查作物数量
-    let current = obj
-        .get("crops")
-        .and_then(|v| v.as_object())
-        .and_then(|c| c.get(&crop))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    if current < count {
-        return Err("作物数量不足，无法留种".to_string());
-    }
+        // 检查作物数量
+        let current = obj
+            .get("crops")
+            .and_then(|v| v.as_object())
+            .and_then(|c| c.get(&crop))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if current < count {
+            return Err("作物数量不足，无法留种".to_string());
+        }
 
-    // 扣作物
-    {
-        let crops = obj
-            .entry("crops".to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Some(crops_obj) = crops.as_object_mut() {
-            let new_count = current - count;
-            if new_count == 0 {
-                crops_obj.remove(&crop);
-            } else {
-                crops_obj.insert(crop.clone(), Value::from(new_count));
+        // 扣作物
+        {
+            let crops = obj
+                .entry("crops".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(crops_obj) = crops.as_object_mut() {
+                let new_count = current - count;
+                if new_count == 0 {
+                    crops_obj.remove(&crop);
+                } else {
+                    crops_obj.insert(crop.clone(), Value::from(new_count));
+                }
             }
         }
-    }
 
-    // 加种子
-    {
-        let seeds = obj
-            .entry("seeds".to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Some(seeds_obj) = seeds.as_object_mut() {
-            let prev = seeds_obj.get(&crop).and_then(|v| v.as_u64()).unwrap_or(0);
-            seeds_obj.insert(crop.clone(), Value::from(prev + count));
+        // 加种子
+        {
+            let seeds = obj
+                .entry("seeds".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(seeds_obj) = seeds.as_object_mut() {
+                let prev = seeds_obj.get(&crop).and_then(|v| v.as_u64()).unwrap_or(0);
+                seeds_obj.insert(crop.clone(), Value::from(prev + count));
+            }
         }
-    }
 
-    data_manager::write_garden_data(&app, &data)?;
-    // 返回 GardenOperationResult 形状
-    Ok(json!({
-        "success": true,
-        "gardenData": data,
-        "unlockedAchievements": []
-    }))
+        // 返回 GardenOperationResult 形状
+        Ok((json!({
+            "success": true,
+            "gardenData": &*data,
+            "unlockedAchievements": []
+        }), true))
+    })
+    .await
 }
 
 // ===== 辅助 =====
@@ -2089,6 +2277,8 @@ fn achievement_to_json(cfg: &AchievementCfg) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    use tempfile::TempDir;
 
     fn base_garden() -> Value {
         json!({
@@ -2957,5 +3147,476 @@ mod tests {
             .unwrap_or("");
         assert!(!unlocked_at.is_empty(), "unlockedAt 应为时间戳");
         assert!(unlocked_at.ends_with('Z'), "应为 UTC 时间");
+    }
+
+    // ===== 土地解锁（PLOT_UNLOCK_CONFIG / apply_unlock）=====
+
+    /// 12 块地全部锁定（0-5 默认解锁），可指定金币与成就的菜园子初始数据
+    fn garden_for_unlock(coins: u64, achievements: Value) -> Value {
+        let plots: Vec<Value> = (0..12)
+            .map(|i| {
+                json!({
+                    "id": i,
+                    "crop": null,
+                    "progress": 0,
+                    "plantedAt": null,
+                    "locked": i >= 6
+                })
+            })
+            .collect();
+        json!({
+            "coins": coins,
+            "seeds": { "carrot": 0, "tomato": 0, "sunflower": 0, "rose": 0, "osmanthus": 0 },
+            "crops": {},
+            "plots": plots,
+            "achievements": achievements,
+            "achievementStats": {
+                "totalFocusMinutes": 0,
+                "totalHarvestCount": 0,
+                "totalPlantCount": 0,
+                "totalCoinsEarned": 0,
+                "cropTypesCollected": []
+            }
+        })
+    }
+
+    /// 12 块已解锁空地（并发测试用）
+    fn unlocked_plots() -> Vec<Value> {
+        (0..12)
+            .map(|i| {
+                json!({
+                    "id": i,
+                    "crop": null,
+                    "progress": 0,
+                    "plantedAt": null,
+                    "locked": false
+                })
+            })
+            .collect()
+    }
+
+    /// 并发测试用初始数据：指定 plots / coins / achievements，带完整 v3 字段
+    fn garden_for_concurrency(plots: Vec<Value>, coins: u64, achievements: Value) -> Value {
+        json!({
+            "coins": coins,
+            "seeds": { "carrot": 0, "tomato": 0, "sunflower": 0, "rose": 0, "osmanthus": 0 },
+            "crops": {},
+            "plots": plots,
+            "achievements": achievements,
+            "achievementStats": {
+                "totalFocusMinutes": 0,
+                "totalHarvestCount": 0,
+                "totalPlantCount": 0,
+                "totalCoinsEarned": 0,
+                "cropTypesCollected": []
+            },
+            "combo": { "count": 0, "best": 0, "active": false },
+            "dailyCap": { "date": "", "growthMinutes": 0 }
+        })
+    }
+
+    #[test]
+    fn plot_unlock_config_matches_frontend() {
+        // 与 src/stores/garden.ts 的 PLOT_UNLOCK_CONFIG 逐项对齐
+        assert_eq!(PLOT_UNLOCK_CONFIG.len(), 12);
+        for i in 0..6 {
+            assert_eq!(PLOT_UNLOCK_CONFIG[i], PlotUnlockRule::Default);
+        }
+        assert_eq!(PLOT_UNLOCK_CONFIG[6], PlotUnlockRule::Coins(100));
+        assert_eq!(PLOT_UNLOCK_CONFIG[7], PlotUnlockRule::Coins(150));
+        assert_eq!(PLOT_UNLOCK_CONFIG[8], PlotUnlockRule::Achievement("signin100"));
+        assert_eq!(PLOT_UNLOCK_CONFIG[9], PlotUnlockRule::Achievement("coins5000"));
+        assert_eq!(PLOT_UNLOCK_CONFIG[10], PlotUnlockRule::Coins(500));
+        assert_eq!(PLOT_UNLOCK_CONFIG[11], PlotUnlockRule::Coins(800));
+    }
+
+    #[test]
+    fn unlock_coins_plot_deducts_exact_price() {
+        for (plot_id, price) in [(6u32, 100u64), (7, 150), (10, 500), (11, 800)] {
+            let mut g = garden_for_unlock(price + 20, json!({}));
+            let changed = apply_unlock(&mut g, plot_id).unwrap();
+            assert!(changed, "锁定金币地应发生变更");
+            assert_eq!(
+                g["coins"],
+                json!(20),
+                "解锁地块 {} 应恰好扣除 {} 金币",
+                plot_id,
+                price
+            );
+            assert_eq!(g["plots"][plot_id as usize]["locked"], json!(false));
+            assert!(g["plots"][plot_id as usize]["crop"].is_null());
+        }
+    }
+
+    #[test]
+    fn unlock_coins_plot_rejects_insufficient_without_deducting() {
+        for (plot_id, price) in [(6u32, 100u64), (7, 150), (10, 500), (11, 800)] {
+            let mut g = garden_for_unlock(price - 1, json!({}));
+            let err = apply_unlock(&mut g, plot_id).unwrap_err();
+            assert!(
+                err.contains("金币不足"),
+                "地块 {} 金币不足应返回明确错误，实际: {}",
+                plot_id,
+                err
+            );
+            // 拒绝时不扣款、不解锁
+            assert_eq!(g["coins"], json!(price - 1));
+            assert_eq!(g["plots"][plot_id as usize]["locked"], json!(true));
+        }
+    }
+
+    #[test]
+    fn unlock_achievement_plot_requires_unlocked_achievement() {
+        // 未达成：拒绝且不解锁
+        let mut g = garden_for_unlock(0, json!({}));
+        let err = apply_unlock(&mut g, 8).unwrap_err();
+        assert!(err.contains("未达成解锁条件"), "实际: {}", err);
+        assert_eq!(g["plots"][8]["locked"], json!(true));
+
+        // unlocked=false 同样拒绝
+        let mut g = garden_for_unlock(
+            0,
+            json!({ "signin100": { "unlocked": false, "unlockedAt": "2026-01-01T00:00:00Z" } }),
+        );
+        assert!(apply_unlock(&mut g, 8).is_err());
+        assert_eq!(g["plots"][8]["locked"], json!(true));
+
+        // 达成：放行且不扣金币
+        let mut g = garden_for_unlock(
+            0,
+            json!({ "signin100": { "unlocked": true, "unlockedAt": "2026-01-01T00:00:00Z" } }),
+        );
+        assert!(apply_unlock(&mut g, 8).unwrap());
+        assert_eq!(g["plots"][8]["locked"], json!(false));
+        assert_eq!(g["coins"], json!(0), "成就解锁地不应扣金币");
+
+        // 另一块成就地（coins5000）
+        let mut g = garden_for_unlock(
+            0,
+            json!({ "coins5000": { "unlocked": true, "unlockedAt": "2026-01-01T00:00:00Z" } }),
+        );
+        // signin100 未达成不影响 coins5000 地块
+        assert!(apply_unlock(&mut g, 9).unwrap());
+        assert_eq!(g["plots"][9]["locked"], json!(false));
+    }
+
+    #[test]
+    fn unlock_is_idempotent_and_keeps_crop_and_coins() {
+        // 首次解锁扣 100
+        let mut g = garden_for_unlock(100, json!({}));
+        assert!(apply_unlock(&mut g, 6).unwrap());
+        assert_eq!(g["coins"], json!(0));
+        assert_eq!(g["plots"][6]["locked"], json!(false));
+
+        // 在已解锁地块上种了作物后重复解锁：成功、不扣款、不清作物
+        g["plots"][6]["crop"] = json!("carrot");
+        g["plots"][6]["progress"] = json!(10);
+        let changed = apply_unlock(&mut g, 6).unwrap();
+        assert!(!changed, "重复解锁不应视为状态变更");
+        assert_eq!(g["coins"], json!(0), "重复解锁不得再次扣款");
+        assert_eq!(g["plots"][6]["crop"], json!("carrot"));
+        assert_eq!(g["plots"][6]["progress"], json!(10));
+
+        // 金币为 0 时重复解锁已解锁地也不应报「金币不足」
+        assert!(apply_unlock(&mut g, 6).is_ok());
+    }
+
+    #[test]
+    fn unlock_invalid_plot_rejected() {
+        let mut g = garden_for_unlock(1000, json!({}));
+        let err = apply_unlock(&mut g, 12).unwrap_err();
+        assert!(err.contains("土地不存在"), "实际: {}", err);
+        assert_eq!(g["coins"], json!(1000), "错误路径不得扣款");
+    }
+
+    // ===== 读-改-写并发安全（真实临时数据目录 + 生产事务入口）=====
+
+    /// 并发 addFocus + recordFocus：
+    /// 修复前两个 async 命令各自 read→改→write，会互相覆盖导致「专注分钟 / 连击+救活」丢一个；
+    /// 修复后 with_garden_file 的全局事务锁让两次更新都保留。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_add_focus_and_record_focus_keeps_both_updates() {
+        let dir = TempDir::new().expect("创建临时目录失败");
+        let path = dir.path().join("garden_data.json");
+
+        let mut plots = unlocked_plots();
+        plots[1] = json!({
+            "id": 1,
+            "crop": "carrot",
+            "progress": 10,
+            "plantedAt": "2026-01-01T00:00:00Z",
+            "locked": false,
+            "wilted": true
+        });
+        let initial = garden_for_concurrency(plots, 100, json!({}));
+        data_manager::write_garden_data_at(&path, &initial).expect("写入初始数据失败");
+
+        let p1 = path.clone();
+        let t1 = tokio::spawn(async move {
+            data_manager::with_garden_file(&p1, |data| {
+                // 人为拉长事务窗口：若串行锁失效，两个任务会同时读到旧快照，必丢一次更新
+                std::thread::sleep(Duration::from_millis(60));
+                apply_focus_minutes(data, 25);
+                Ok(((), true))
+            })
+            .await
+        });
+        let p2 = path.clone();
+        let t2 = tokio::spawn(async move {
+            data_manager::with_garden_file(&p2, |data| {
+                std::thread::sleep(Duration::from_millis(60));
+                record_focus_completion(data, true);
+                Ok(((), true))
+            })
+            .await
+        });
+        let (r1, r2) = tokio::join!(t1, t2);
+        r1.expect("addFocus 任务 join 失败").expect("addFocus 事务失败");
+        r2.expect("recordFocus 任务 join 失败").expect("recordFocus 事务失败");
+
+        let g = data_manager::read_garden_data_at(&path).expect("读取最终数据失败");
+        assert_eq!(
+            g["achievementStats"]["totalFocusMinutes"],
+            json!(25),
+            "addFocus 的专注分钟不能丢"
+        );
+        assert_eq!(g["combo"]["count"], json!(1), "recordFocus 的连击不能丢");
+        assert_eq!(
+            g["plots"][1]["wilted"],
+            json!(false),
+            "recordFocus 的枯萎救活不能丢"
+        );
+    }
+
+    /// 并发 grow + harvest 金币与进度守恒：
+    /// - 成熟地块 0（胡萝卜 25/25）与生长中地块 1（0/25）；
+    /// - 无论 grow / harvest 谁先执行，最终都应是：收获入库 1、金币 +5（仅收获奖励）、
+    ///   地块 0 清空、地块 1 进度 +1、每日配额 +1；
+    /// - 若锁失效：后写者覆盖先写者 → 要么收获丢失（地块复活/金币 0），要么生长丢失（地块 1 进度 0）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_grow_and_harvest_conserves_coins_and_progress() {
+        let dir = TempDir::new().expect("创建临时目录失败");
+        let path = dir.path().join("garden_data.json");
+
+        let mut plots = unlocked_plots();
+        plots[0] = json!({
+            "id": 0,
+            "crop": "carrot",
+            "progress": 25,
+            "plantedAt": "2026-01-01T00:00:00Z",
+            "locked": false
+        });
+        plots[1] = json!({
+            "id": 1,
+            "crop": "carrot",
+            "progress": 0,
+            "plantedAt": "2026-01-01T00:00:00Z",
+            "locked": false
+        });
+        // 预解锁首次收获会触发的成就，避免成就奖励金币干扰「金币守恒」断言
+        let achievements = json!({
+            "harvest1": { "unlocked": true, "unlockedAt": "2026-01-01T00:00:00Z" },
+            "collect1": { "unlocked": true, "unlockedAt": "2026-01-01T00:00:00Z" },
+            "plant1": { "unlocked": true, "unlockedAt": "2026-01-01T00:00:00Z" }
+        });
+        let initial = garden_for_concurrency(plots, 0, achievements);
+        data_manager::write_garden_data_at(&path, &initial).expect("写入初始数据失败");
+
+        let p1 = path.clone();
+        let t_grow = tokio::spawn(async move {
+            data_manager::with_garden_file(&p1, |data| {
+                std::thread::sleep(Duration::from_millis(60));
+                let _ = apply_growth(data, 1);
+                Ok(((), true))
+            })
+            .await
+        });
+        let p2 = path.clone();
+        let t_harvest = tokio::spawn(async move {
+            data_manager::with_garden_file(&p2, |data| {
+                std::thread::sleep(Duration::from_millis(60));
+                let (crop, reward, _unlocked) = apply_harvest(data, 0)?;
+                assert_eq!(crop, "carrot");
+                assert_eq!(reward, 5, "胡萝卜收获金币 = value/2 = 5");
+                Ok(((), true))
+            })
+            .await
+        });
+        let (r1, r2) = tokio::join!(t_grow, t_harvest);
+        r1.expect("grow 任务 join 失败").expect("grow 事务失败");
+        r2.expect("harvest 任务 join 失败").expect("harvest 事务失败");
+
+        let g = data_manager::read_garden_data_at(&path).expect("读取最终数据失败");
+        assert_eq!(g["coins"], json!(5), "金币应恰为收获奖励，不丢不重");
+        assert_eq!(g["crops"]["carrot"], json!(1), "收获入库恰好 1 个");
+        assert!(g["plots"][0]["crop"].is_null(), "收获后地块 0 必须清空");
+        assert_eq!(
+            g["plots"][1]["progress"],
+            json!(1),
+            "生长进度 +1 不能丢失"
+        );
+        assert_eq!(
+            g["achievementStats"]["totalHarvestCount"],
+            json!(1),
+            "收获统计恰好 +1"
+        );
+        assert_eq!(
+            g["achievementStats"]["totalCoinsEarned"],
+            json!(5),
+            "金币累计统计与收获奖励一致"
+        );
+        assert_eq!(
+            g["dailyCap"]["growthMinutes"],
+            json!(1),
+            "每日生长配额已消耗 1 分钟"
+        );
+    }
+
+    /// 事务内返回 Err 时不得落盘（保持旧实现「出错不写回」语义）
+    #[tokio::test]
+    async fn with_garden_file_error_does_not_persist() {
+        let dir = TempDir::new().expect("创建临时目录失败");
+        let path = dir.path().join("garden_data.json");
+        let initial = garden_for_concurrency(unlocked_plots(), 77, json!({}));
+        data_manager::write_garden_data_at(&path, &initial).expect("写入初始数据失败");
+
+        let res: Result<(), String> = data_manager::with_garden_file(&path, |data| {
+            data["coins"] = json!(0);
+            Err("模拟校验失败".to_string())
+        })
+        .await;
+        assert!(res.is_err());
+
+        let g = data_manager::read_garden_data_at(&path).expect("读取最终数据失败");
+        assert_eq!(g["coins"], json!(77), "事务失败后不得写回半成品");
+    }
+
+    /// 解锁走真实临时文件事务：成功时扣款+解锁一起落盘；失败（金币不足）时不得落盘
+    #[tokio::test]
+    async fn unlock_transaction_persists_deduction_and_rejects_insufficient() {
+        let dir = TempDir::new().expect("创建临时目录失败");
+        let path = dir.path().join("garden_data.json");
+        data_manager::write_garden_data_at(&path, &garden_for_unlock(120, json!({})))
+            .expect("写入初始数据失败");
+
+        // 第 6 块地 100 金币：成功扣款并解锁（120 → 20）
+        let changed = data_manager::with_garden_file(&path, |data| {
+            let changed = apply_unlock(data, 6)?;
+            Ok((changed, changed))
+        })
+        .await
+        .expect("解锁第 6 块地应成功");
+        assert!(changed);
+        let g = data_manager::read_garden_data_at(&path).expect("读取数据失败");
+        assert_eq!(g["coins"], json!(20));
+        assert_eq!(g["plots"][6]["locked"], json!(false));
+
+        // 第 7 块地 150 金币：余额 20 不足 → 事务返回 Err，文件保持原样
+        let res: Result<bool, String> = data_manager::with_garden_file(&path, |data| {
+            let changed = apply_unlock(data, 7)?;
+            Ok((changed, changed))
+        })
+        .await;
+        assert!(res.is_err(), "金币不足应拒绝解锁");
+        let g = data_manager::read_garden_data_at(&path).expect("读取数据失败");
+        assert_eq!(g["coins"], json!(20), "拒绝时不得扣款");
+        assert_eq!(g["plots"][7]["locked"], json!(true), "拒绝时不得解锁");
+    }
+
+    /// 并发 buy + sell：同一金币/种子/作物账本，串行化后两笔都应生效
+    /// - 初始 coins=100、crops.carrot=1；
+    /// - 买胡萝卜种子（-8）与卖胡萝卜（+10）并发 → 最终 coins=102、seeds.carrot=1、crops 清空；
+    /// - 若锁失效：两笔都基于旧快照写回，必然丢买（seeds=0）或丢卖（crops 仍在/金币不是 102）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_buy_and_sell_conserves_coins_and_inventory() {
+        let dir = TempDir::new().expect("创建临时目录失败");
+        let path = dir.path().join("garden_data.json");
+
+        let mut initial = garden_for_concurrency(unlocked_plots(), 100, json!({}));
+        initial["crops"] = json!({ "carrot": 1 });
+        data_manager::write_garden_data_at(&path, &initial).expect("写入初始数据失败");
+
+        let p1 = path.clone();
+        let t_buy = tokio::spawn(async move {
+            data_manager::with_garden_file(&p1, |data| {
+                std::thread::sleep(Duration::from_millis(60));
+                apply_buy(data, "carrot", 1)?;
+                Ok(((), true))
+            })
+            .await
+        });
+        let p2 = path.clone();
+        let t_sell = tokio::spawn(async move {
+            data_manager::with_garden_file(&p2, |data| {
+                std::thread::sleep(Duration::from_millis(60));
+                let (_total_price, _unlocked) = apply_sell(data, "carrot", 1)?;
+                Ok(((), true))
+            })
+            .await
+        });
+        let (r1, r2) = tokio::join!(t_buy, t_sell);
+        r1.expect("buy 任务 join 失败").expect("buy 事务失败");
+        r2.expect("sell 任务 join 失败").expect("sell 事务失败");
+
+        let g = data_manager::read_garden_data_at(&path).expect("读取最终数据失败");
+        assert_eq!(
+            g["coins"],
+            json!(102),
+            "金币守恒：100 - 8（买种子）+ 10（卖作物）= 102"
+        );
+        assert_eq!(g["seeds"]["carrot"], json!(1), "买到的种子不能丢");
+        assert!(
+            !g["crops"].as_object().unwrap().contains_key("carrot"),
+            "卖出的作物不能残留（也不能因旧快照复活）"
+        );
+        assert_eq!(
+            g["achievementStats"]["totalCoinsEarned"],
+            json!(10),
+            "仅出售计入累计金币（购买种子不产生）"
+        );
+    }
+
+    /// apply_harvest_all（纯函数）聚合/奖励/跳过规则（重构自原命令内联逻辑，防回归）
+    #[test]
+    fn apply_harvest_all_aggregates_only_mature_non_wilted() {
+        let mut plots = unlocked_plots();
+        plots[0] = json!({ "id": 0, "crop": "carrot", "progress": 25, "plantedAt": "2026-01-01T00:00:00Z", "locked": false });
+        plots[1] = json!({ "id": 1, "crop": "carrot", "progress": 30, "plantedAt": "2026-01-01T00:00:00Z", "locked": false });
+        plots[2] = json!({ "id": 2, "crop": "tomato", "progress": 50, "plantedAt": "2026-01-01T00:00:00Z", "locked": false });
+        plots[3] = json!({ "id": 3, "crop": "carrot", "progress": 10, "plantedAt": "2026-01-01T00:00:00Z", "locked": false });
+        plots[4] = json!({ "id": 4, "crop": "carrot", "progress": 25, "plantedAt": "2026-01-01T00:00:00Z", "locked": false, "wilted": true });
+        // 预解锁首次收获会触发的成就，避免成就奖励干扰断言
+        let achievements = json!({
+            "harvest1": { "unlocked": true, "unlockedAt": "2026-01-01T00:00:00Z" },
+            "collect1": { "unlocked": true, "unlockedAt": "2026-01-01T00:00:00Z" }
+        });
+        let mut g = garden_for_concurrency(plots, 0, achievements);
+
+        let (harvested, total_coins, unlocked) = apply_harvest_all(&mut g).unwrap();
+        assert!(unlocked.is_empty(), "预解锁后不应再解锁新成就");
+        assert_eq!(total_coins, 20, "胡萝卜 5×2 + 番茄 10 = 20");
+        assert_eq!(g["coins"], json!(20));
+        assert_eq!(g["crops"]["carrot"], json!(2));
+        assert_eq!(g["crops"]["tomato"], json!(1));
+
+        // 按作物聚合，顺序按首次出现
+        assert_eq!(harvested.len(), 2);
+        assert_eq!(harvested[0]["crop"], json!("carrot"));
+        assert_eq!(harvested[0]["count"], json!(2));
+        assert_eq!(harvested[0]["name"], json!("胡萝卜"));
+        assert_eq!(harvested[1]["crop"], json!("tomato"));
+        assert_eq!(harvested[1]["count"], json!(1));
+
+        // 成熟地清空；未成熟/枯萎地保留
+        for idx in 0..3 {
+            assert!(g["plots"][idx]["crop"].is_null(), "地块 {} 应清空", idx);
+        }
+        assert_eq!(g["plots"][3]["crop"], json!("carrot"));
+        assert_eq!(g["plots"][3]["progress"], json!(10));
+        assert_eq!(g["plots"][4]["crop"], json!("carrot"));
+        assert_eq!(g["plots"][4]["wilted"], json!(true));
+
+        assert_eq!(g["achievementStats"]["totalHarvestCount"], json!(3));
+        assert_eq!(g["achievementStats"]["totalCoinsEarned"], json!(20));
     }
 }

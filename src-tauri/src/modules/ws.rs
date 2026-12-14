@@ -66,6 +66,33 @@ pub fn next_id() -> String {
     MSG_ID.fetch_add(1, Ordering::Relaxed).to_string()
 }
 
+/// 构造 WS 消息：`type` / `id` 是协议保留字段，必须在本函数最后写入，
+/// 不允许调用方传入的 `params` 覆盖（否则 `p2p_signal` 的 payload 可把
+/// `peer:offer` 改写成任意消息类型，绕过类型白名单）。
+fn build_message(
+    msg_type: &str,
+    id: Option<&str>,
+    params: &serde_json::Value,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut msg = serde_json::Map::new();
+    if let Some(obj) = params.as_object() {
+        for (k, v) in obj {
+            if k == "type" || k == "id" {
+                continue;
+            }
+            msg.insert(k.clone(), v.clone());
+        }
+    }
+    msg.insert(
+        "type".to_string(),
+        serde_json::Value::String(msg_type.to_string()),
+    );
+    if let Some(id) = id {
+        msg.insert("id".to_string(), serde_json::Value::String(id.to_string()));
+    }
+    msg
+}
+
 /// 判断服务器地址是否为 https（决定 ws/wss 前缀）
 fn ws_url(token: &str) -> String {
     let base = if SERVER_URL.starts_with("https://") {
@@ -208,14 +235,7 @@ pub async fn request(
     ensure_connected(app, state, token).await?;
 
     let id = next_id();
-    let mut msg = serde_json::Map::new();
-    msg.insert("type".to_string(), serde_json::Value::String(msg_type.to_string()));
-    msg.insert("id".to_string(), serde_json::Value::String(id.clone()));
-    if let Some(obj) = params.as_object() {
-        for (k, v) in obj {
-            msg.insert(k.clone(), v.clone());
-        }
-    }
+    let msg = build_message(msg_type, Some(&id), &params);
 
     let (tx, rx) = oneshot::channel();
     {
@@ -254,13 +274,7 @@ pub async fn send(
 ) -> Result<(), String> {
     ensure_connected(app, state, token).await?;
 
-    let mut msg = serde_json::Map::new();
-    msg.insert("type".to_string(), serde_json::Value::String(msg_type.to_string()));
-    if let Some(obj) = params.as_object() {
-        for (k, v) in obj {
-            msg.insert(k.clone(), v.clone());
-        }
-    }
+    let msg = build_message(msg_type, None, &params);
 
     let mut guard = state.write.lock().await;
     let write = guard
@@ -292,5 +306,24 @@ mod tests {
         let url = ws_url("test-token");
         assert!(url.starts_with("wss://"));
         assert!(url.contains("/ws?token=test-token"));
+    }
+
+    #[test]
+    fn test_build_message_reserves_type_and_id() {
+        let params = serde_json::json!({
+            "type": "room:create",
+            "id": "forged-id",
+            "to_user_id": "u2",
+            "sdp": "v=0",
+        });
+        let msg = build_message("peer:offer", Some("real-id"), &params);
+        assert_eq!(msg["type"], "peer:offer");
+        assert_eq!(msg["id"], "real-id");
+        assert_eq!(msg["to_user_id"], "u2");
+        assert_eq!(msg["sdp"], "v=0");
+
+        let event = build_message("peer:ice", None, &params);
+        assert_eq!(event["type"], "peer:ice");
+        assert!(!event.contains_key("id"));
     }
 }

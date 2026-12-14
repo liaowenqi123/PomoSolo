@@ -42,10 +42,17 @@ pub async fn p2p_signal(
     if !["peer:offer", "peer:answer", "peer:ice", "peer:bye"].contains(&msg_type.as_str()) {
         return Err(format!("非法信令类型: {}", msg_type));
     }
+    if to_user_id.trim().is_empty() {
+        return Err("缺少目标用户".to_string());
+    }
     let token = require_token(&state).await?;
     let mut params = serde_json::json!({ "to_user_id": to_user_id });
     if let Some(obj) = payload.as_object() {
         for (k, v) in obj {
+            // 保留字段不可由 payload 覆盖：否则可改写目标用户/消息类型
+            if k == "type" || k == "id" || k == "to_user_id" {
+                continue;
+            }
             params[k.clone()] = v.clone();
         }
     }

@@ -5,12 +5,27 @@
 
 use serde_json::Value;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 
-/// 菜园子数据锁（防止并发写）
+/// 菜园子单次文件读/写锁（防文件撕裂）。
+///
+/// ⚠️ 只覆盖一次 `fs::read` 或一次 `fs::write`，**不覆盖**「读→改→写」整段；
+/// 需要原子读改写时必须通过 [`with_garden_file`] / [`with_garden_data`] 持有
+/// 下面的 `GARDEN_RMW_LOCK`。
 static GARDEN_LOCK: Mutex<()> = Mutex::new(());
+
+/// 菜园子「读→改→写」串行事务锁（async）。
+///
+/// 所有会写 `garden_data.json` 的命令都必须把整段 read→modify→write 包在
+/// [`with_garden_file`] / [`with_garden_data`]（或显式持有本锁）内，否则并发命令
+/// （如 `garden_update_focus` 与 `garden_record_focus`、`garden_grow` 与
+/// `garden_harvest`、快速 buy/sell）会基于同一旧快照互相覆盖，造成丢账/复制作物。
+///
+/// 锁顺序固定为「先 GARDEN_RMW_LOCK（async），后 GARDEN_LOCK（std）」，不存在反向
+/// 获取；闭包内禁止再次调用 `with_garden_*`（会重入死锁）。
+static GARDEN_RMW_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 获取数据目录
 fn get_data_dir(app: &AppHandle) -> PathBuf {
@@ -24,7 +39,7 @@ fn get_data_dir(app: &AppHandle) -> PathBuf {
 }
 
 /// 读取 JSON 文件
-pub fn read_json_file(path: &PathBuf) -> Result<Value, String> {
+pub fn read_json_file(path: &Path) -> Result<Value, String> {
     if !path.exists() {
         return Ok(serde_json::json!({}));
     }
@@ -36,7 +51,7 @@ pub fn read_json_file(path: &PathBuf) -> Result<Value, String> {
 }
 
 /// 写入 JSON 文件
-pub fn write_json_file(path: &PathBuf, data: &Value) -> Result<(), String> {
+pub fn write_json_file(path: &Path, data: &Value) -> Result<(), String> {
     let content = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
     fs::write(path, content).map_err(|e| e.to_string())
 }
@@ -51,6 +66,11 @@ pub fn read_data(app: &AppHandle) -> Result<Value, String> {
 pub fn write_data(app: &AppHandle, data: &Value) -> Result<(), String> {
     let path = get_data_dir(app).join("data.json");
     write_json_file(&path, data)
+}
+
+/// 菜园子数据文件路径（app_data_dir/PomoSolo/data/garden_data.json）
+fn garden_data_path(app: &AppHandle) -> PathBuf {
+    get_data_dir(app).join("garden_data.json")
 }
 
 /// 读取设置
@@ -133,13 +153,19 @@ fn ensure_plots_complete(data: &mut Value) {
 /// 文件不存在或为空时返回默认数据结构（含 12 块 plots），
 /// 文件存在但 plots 缺失或不足 12 个时自动补齐。
 pub fn read_garden_data(app: &AppHandle) -> Result<Value, String> {
+    read_garden_data_at(&garden_data_path(app))
+}
+
+/// 按路径读取菜园子数据（带文件级锁；供命令与并发单测复用）。
+///
+/// 文件不存在 / 为空 / 非法 JSON 时回退默认结构，并补齐 12 块 plots。
+pub fn read_garden_data_at(path: &Path) -> Result<Value, String> {
     let _lock = GARDEN_LOCK.lock().map_err(|e| e.to_string())?;
-    let path = get_data_dir(app).join("garden_data.json");
 
     let mut data = if !path.exists() {
         create_default_garden_data()
     } else {
-        match fs::read_to_string(&path) {
+        match fs::read_to_string(path) {
             Ok(content) if content.trim().is_empty() => create_default_garden_data(),
             Ok(content) => match serde_json::from_str::<Value>(&content) {
                 Ok(v) if v.is_object() => v,
@@ -156,9 +182,51 @@ pub fn read_garden_data(app: &AppHandle) -> Result<Value, String> {
 
 /// 写入菜园子数据（带锁）
 pub fn write_garden_data(app: &AppHandle, data: &Value) -> Result<(), String> {
+    write_garden_data_at(&garden_data_path(app), data)
+}
+
+/// 按路径写入菜园子数据（带文件级锁；供命令与并发单测复用）。
+pub fn write_garden_data_at(path: &Path, data: &Value) -> Result<(), String> {
     let _lock = GARDEN_LOCK.lock().map_err(|e| e.to_string())?;
-    let path = get_data_dir(app).join("garden_data.json");
-    write_json_file(&path, data)
+    write_json_file(path, data)
+}
+
+/// 在菜园子全局写事务锁内执行一次「读 → 改 → 写」。
+///
+/// * `f` 拿到可变的菜园子数据，返回 `(结果, 是否需要写回)`；
+/// * `f` 返回 `Err` 时不写回（与旧实现「出错不落盘」一致）；
+/// * 持锁期间 `f` 不得再调用本函数 / [`with_garden_data`] / 任何会获取同一把锁的命令，
+///   否则会重入死锁。纯逻辑 helper（`apply_*` / `record_focus_completion` 等）不取锁，可安全调用。
+pub async fn with_garden_file<T, F>(path: &Path, f: F) -> Result<T, String>
+where
+    F: FnOnce(&mut Value) -> Result<(T, bool), String>,
+{
+    let _guard = GARDEN_RMW_LOCK.lock().await;
+    let mut data = read_garden_data_at(path)?;
+    let (out, dirty) = f(&mut data)?;
+    if dirty {
+        write_garden_data_at(path, &data)?;
+    }
+    Ok(out)
+}
+
+/// `AppHandle` 版本的事务入口：读取 `garden_data.json` 并在同一把全局锁内完成「读 → 改 → 写」。
+///
+/// 所有写菜园子数据的 async 命令都应经由本函数（或 [`with_garden_file`]）落盘。
+pub async fn with_garden_data<T, F>(app: &AppHandle, f: F) -> Result<T, String>
+where
+    F: FnOnce(&mut Value) -> Result<(T, bool), String>,
+{
+    with_garden_file(&garden_data_path(app), f).await
+}
+
+/// 显式获取菜园子写事务锁（供不便改造成闭包形式、但需要整段串行化的命令使用）。
+///
+/// 返回的 guard 必须持有到「读 → 改 → 写」全部完成（通常 `let _guard = ...;` 到函数结束）。
+/// 与 [`with_garden_file`] 共用同一把 `GARDEN_RMW_LOCK`；持锁期间同样禁止再调用
+/// `with_garden_*` / `lock_garden_rmw`（会重入死锁）。
+pub async fn lock_garden_rmw() -> tokio::sync::MutexGuard<'static, ()> {
+    GARDEN_RMW_LOCK.lock().await
 }
 
 #[cfg(test)]

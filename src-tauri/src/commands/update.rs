@@ -32,7 +32,7 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Emitter, Manager};
@@ -413,13 +413,13 @@ fn is_prerelease(version: &str) -> bool {
     })
 }
 
-/// 解析 tauri.conf.json 中 updater.pubkey（minisign 公钥文本的 base64）
+/// 解析 minisign 公钥：返回 (key_id, Ed25519 公钥)。
 ///
 /// 配置格式：base64( "untrusted comment: minisign public key: XXXX\nRWT<base64>" )，
 /// RWT 行 base64 解码后 42 字节 = [0..2]算法 + [2..10]key_id + [10..42]Ed25519 公钥。
 /// ⚠️ v4.5.20 修复：此前错误取 bytes[3..35]（把 key_id 尾段拼进公钥），导致提取的公钥
 /// 是垃圾值、任何真实签名都无法通过验证（现象：下载完提示"安装包签名验证失败"）。
-fn parse_pubkey(pubkey_b64: &str) -> Option<[u8; 32]> {
+fn parse_pubkey_parts(pubkey_b64: &str) -> Option<([u8; 8], [u8; 32])> {
     let text = B64.decode(pubkey_b64).ok()?;
     let text = String::from_utf8(text).ok()?;
     let line = text.lines().find(|l| l.trim().starts_with("RWT"))?;
@@ -427,10 +427,23 @@ fn parse_pubkey(pubkey_b64: &str) -> Option<[u8; 32]> {
     if bytes.len() < 42 {
         return None;
     }
-    bytes.get(10..42)?.try_into().ok()
+    let key_id: [u8; 8] = bytes.get(2..10)?.try_into().ok()?;
+    let key: [u8; 32] = bytes.get(10..42)?.try_into().ok()?;
+    Some((key_id, key))
+}
+
+/// 解析公钥（兼容旧接口：只取 Ed25519 公钥 32 字节）
+///
+/// 生产路径已改用 `parse_pubkey_parts`（需 key_id）；保留本函数供旧兼容测试使用。
+#[allow(dead_code)]
+fn parse_pubkey(pubkey_b64: &str) -> Option<[u8; 32]> {
+    parse_pubkey_parts(pubkey_b64).map(|(_, key)| key)
 }
 
 /// 校验安装包签名（v4.5.20 重写）
+///
+/// ⚠️ 仅保留旧行为/旧发布物兼容测试（不校验 trusted comment / global signature，也不绑定版本）；
+/// **生产路径（下载收尾 / 种子安装 / 本地安装包）统一走 `verify_installer_for_version`**。
 ///
 /// tauri updater 的 latest.json `signature` 字段 = base64(minisign 签名文本)：
 ///   untrusted comment: signature from tauri secret key
@@ -442,6 +455,7 @@ fn parse_pubkey(pubkey_b64: &str) -> Option<[u8; 32]> {
 /// [0..2] == "Ed"(0x45 0x64) → 直签模式 Ed25519(文件)。
 ///
 /// 兼容旧格式：若 signature 是裸 64 字节 Ed25519 签名的 base64，按直签模式验证。
+#[allow(dead_code)]
 fn verify_installer(data: &[u8], signature_b64: &str, pubkey_b64: &str) -> bool {
     let Some(pk) = parse_pubkey(pubkey_b64) else {
         return false;
@@ -496,6 +510,219 @@ fn verify_installer(data: &[u8], signature_b64: &str, pubkey_b64: &str) -> bool 
     }
 }
 
+// ── 版本与签名绑定（审计加固） ──
+//
+// 背景：旧实现只验"文件内容签名"，不校验 minisign 的 trusted comment / global signature，
+// 也不把 latest.json 的 version 与签名绑定 → 被控的更新源/代理可把旧版签名配任意高版本号
+// 做降级/重放；本地安装包则可跳过验签直接执行。以下辅助函数把"版本号 == 安装包文件名 ==
+// 签名 trusted comment 里的 file:"绑定在一起，并校验 global signature（防篡改 trusted comment）。
+
+/// 安装包标准文件名：`PomoSolo_<version>_x64-setup.exe`
+fn installer_file_name(version: &str) -> String {
+    format!("PomoSolo_{version}_x64-setup.exe")
+}
+
+/// 版本号是否为本应用可接受的形态（semver 风格 + 可选 prerelease）。
+///
+/// 版本号会参与临时文件名 / 留存文件名 / URL / 签名 trusted comment 比对，
+/// 因此只允许 `[0-9A-Za-z.-]`、必须以数字开头、禁止 `..` 与首尾 `.`/`-`：
+/// 既挡住路径穿越（`/`、`\`、`..`），也挡住超长/空白/控制字符。
+fn is_valid_version(version: &str) -> bool {
+    if version.is_empty() || version.len() > 64 {
+        return false;
+    }
+    if !version.as_bytes()[0].is_ascii_digit() {
+        return false;
+    }
+    if version.contains("..") || version.ends_with('.') || version.ends_with('-') {
+        return false;
+    }
+    version
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+}
+
+/// 目标版本必须严格新于当前版本（防降级/重放）。
+fn validate_newer_version(version: &str, current: &str) -> Result<(), String> {
+    if !is_valid_version(version) {
+        return Err(format!("版本号非法（{}），已拒绝", version));
+    }
+    if !is_newer(version, current) {
+        return Err(format!(
+            "目标版本 {} 不高于当前版本 {}，已拒绝（防降级/重放）",
+            version, current
+        ));
+    }
+    Ok(())
+}
+
+/// 下载/种子安装前的目标版本校验：合法 + 严格新于当前 + 未开启 Beta 时拒绝预发布版本。
+fn validate_target_version(version: &str, current: &str, allow_beta: bool) -> Result<(), String> {
+    validate_newer_version(version, current)?;
+    if !allow_beta && is_prerelease(version) {
+        return Err(format!(
+            "目标版本 {} 为预发布版本，未开启 Beta 更新已拒绝",
+            version
+        ));
+    }
+    Ok(())
+}
+
+/// 解析后的 minisign 签名（latest.json 的 `signature` / `.sig` 文件 = base64(minisign 文本)）。
+struct MinisignSignature {
+    key_id: [u8; 8],
+    primary: [u8; 64],
+    /// `trusted comment: ` 前缀之后的完整内容（如 `timestamp:...\tfile:PomoSolo_x_x64-setup.exe`）
+    trusted_comment: String,
+    global: [u8; 64],
+    prehashed: bool,
+}
+
+/// 解析 minisign 签名文本。
+///
+/// 文本结构：
+/// ```text
+/// untrusted comment: signature from tauri secret key
+/// RUT<base64(74B: alg2 + key_id8 + sig64)>
+/// trusted comment: timestamp:...\tfile:PomoSolo_<version>_x64-setup.exe
+/// <base64(64B global signature)>
+/// ```
+/// 与 minisign-verify 0.2.5 的解析/校验语义保持一致（预哈希 `ED` = blake2b-512 后 Ed25519；
+/// global signature = Ed25519(primary_sig || trusted_comment_content)）。
+fn parse_minisign_signature(signature_b64: &str) -> Option<MinisignSignature> {
+    let text = B64.decode(signature_b64).ok()?;
+    let text = String::from_utf8(text).ok()?;
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    // 容忍缺少 untrusted comment 的旧文本：定位 RUT 行后依次取 trusted comment 与 global sig。
+    let sig_idx = lines.iter().position(|l| l.starts_with("RUT"))?;
+    let sig_line = lines.get(sig_idx)?;
+    let trusted_line = lines.get(sig_idx + 1)?;
+    let global_line = lines.get(sig_idx + 2)?;
+    let trusted_comment = trusted_line.strip_prefix("trusted comment: ")?.to_string();
+    let bin1 = B64.decode(sig_line).ok()?;
+    if bin1.len() != 74 {
+        return None;
+    }
+    let prehashed = match [bin1[0], bin1[1]] {
+        [0x45, 0x44] => true,  // "ED"：预哈希（blake2b-512）模式
+        [0x45, 0x64] => false, // "Ed"：直签
+        _ => return None,
+    };
+    let key_id: [u8; 8] = bin1.get(2..10)?.try_into().ok()?;
+    let primary: [u8; 64] = bin1.get(10..74)?.try_into().ok()?;
+    let global_bytes = B64.decode(global_line).ok()?;
+    let global: [u8; 64] = global_bytes.as_slice().try_into().ok()?;
+    Some(MinisignSignature {
+        key_id,
+        primary,
+        trusted_comment,
+        global,
+        prehashed,
+    })
+}
+
+/// 从 trusted comment 内容中取 `file:` 字段（minisign 约定：`timestamp:<unix>\tfile:<name>`）。
+fn trusted_comment_file(trusted_comment: &str) -> Option<&str> {
+    trusted_comment
+        .split('\t')
+        .find_map(|seg| seg.strip_prefix("file:"))
+}
+
+/// 签名 trusted comment 是否绑定到期望版本的安装包文件名（不校验密码学，仅结构/绑定）。
+fn signature_binds_version(signature_b64: &str, expected_version: &str) -> bool {
+    if !is_valid_version(expected_version) {
+        return false;
+    }
+    let Some(sig) = parse_minisign_signature(signature_b64) else {
+        return false;
+    };
+    let Some(file) = trusted_comment_file(&sig.trusted_comment) else {
+        return false;
+    };
+    file == installer_file_name(expected_version)
+}
+
+/// 单独校验 minisign 头部：key_id 与公钥一致 + global signature 有效。
+///
+/// global signature = Ed25519(primary_signature(64B) || trusted_comment_content)，
+/// 保护 trusted comment 不被篡改（与 minisign-verify 0.2.5 语义一致）。
+fn verify_minisign_header(signature_b64: &str, pubkey_b64: &str) -> bool {
+    let Some(sig) = parse_minisign_signature(signature_b64) else {
+        return false;
+    };
+    let Some((pub_key_id, pub_key)) = parse_pubkey_parts(pubkey_b64) else {
+        return false;
+    };
+    let Ok(vk) = VerifyingKey::from_bytes(&pub_key) else {
+        return false;
+    };
+    if sig.key_id != pub_key_id {
+        return false;
+    }
+    let mut global_msg = Vec::with_capacity(64 + sig.trusted_comment.len());
+    global_msg.extend_from_slice(&sig.primary);
+    global_msg.extend_from_slice(sig.trusted_comment.as_bytes());
+    vk.verify(&global_msg, &Signature::from_bytes(&sig.global))
+        .is_ok()
+}
+
+/// 版本绑定验签：文件内容签名 + global signature + key_id + trusted comment 的 `file:` 必须等于
+/// `PomoSolo_<expected_version>_x64-setup.exe`。
+///
+/// 与旧 `verify_installer` 的差异：
+/// - 不再接受"裸 64 字节直签"（无法绑定版本/文件名）→ 老式裸签名只保留在旧函数兼容测试中；
+/// - 必须校验 global signature（篡改 trusted comment 会失败）；
+/// - 必须校验 key_id 与公钥一致。
+fn verify_installer_for_version(
+    data: &[u8],
+    signature_b64: &str,
+    pubkey_b64: &str,
+    expected_version: &str,
+) -> bool {
+    if !is_valid_version(expected_version) {
+        return false;
+    }
+    let Some(sig) = parse_minisign_signature(signature_b64) else {
+        return false;
+    };
+    let Some(file) = trusted_comment_file(&sig.trusted_comment) else {
+        return false;
+    };
+    if file != installer_file_name(expected_version) {
+        return false;
+    }
+    // 1) key_id + global signature（Ed25519(primary_signature || trusted_comment_content)）
+    if !verify_minisign_header(signature_b64, pubkey_b64) {
+        return false;
+    }
+    // 2) 文件主签名（需再次从公钥构造 VerifyingKey）
+    let Some((_, pub_key)) = parse_pubkey_parts(pubkey_b64) else {
+        return false;
+    };
+    let Ok(vk) = VerifyingKey::from_bytes(&pub_key) else {
+        return false;
+    };
+    let primary_sig = Signature::from_bytes(&sig.primary);
+    if sig.prehashed {
+        use blake2::digest::{Update, VariableOutput};
+        let Ok(mut hasher) = blake2::Blake2bVar::new(64) else {
+            return false;
+        };
+        hasher.update(data);
+        let mut h = [0u8; 64];
+        if hasher.finalize_variable(&mut h).is_err() {
+            return false;
+        }
+        vk.verify(&h, &primary_sig).is_ok()
+    } else {
+        vk.verify(data, &primary_sig).is_ok()
+    }
+}
+
 /// 读取 tauri.conf.json 配置中的更新公钥（plugins.updater.pubkey）
 fn get_update_pubkey(app: &AppHandle) -> Result<String, String> {
     let config = serde_json::to_value(app.config().clone())
@@ -532,7 +759,10 @@ fn installer_store_dir(app: &AppHandle) -> Result<PathBuf, String> {
 
 /// 留存安装包路径（与发版产物命名一致：PomoSolo_<version>_x64-setup.exe）
 fn installer_store_path(app: &AppHandle, version: &str) -> Result<PathBuf, String> {
-    Ok(installer_store_dir(app)?.join(format!("PomoSolo_{version}_x64-setup.exe")))
+    if !is_valid_version(version) {
+        return Err(format!("版本号非法（{}），拒绝拼接安装包路径", version));
+    }
+    Ok(installer_store_dir(app)?.join(installer_file_name(version)))
 }
 
 /// UTC 毫秒时间戳（latest.json 留存用，避免引入额外依赖）
@@ -893,6 +1123,15 @@ async fn retry_backoff(
 /// 下载收尾：验签 → 留存 → 启动安装器退出（与 P2P 种子下载共用逻辑）
 async fn finish_download(app: &AppHandle, dest: &PathBuf, version: &str, signature: &str) {
     *download_mutex().lock().await = None;
+    // 审计加固：安装前再次校验目标版本（防降级/重放），且签名必须绑定到该版本的文件名。
+    if let Err(e) = validate_newer_version(version, env!("CARGO_PKG_VERSION")) {
+        let _ = app.emit(
+            "update-status",
+            serde_json::json!({ "status": "error", "message": e }),
+        );
+        let _ = fs::remove_file(dest);
+        return;
+    }
     let pubkey = match get_update_pubkey(app) {
         Ok(p) => p,
         Err(e) => {
@@ -914,7 +1153,7 @@ async fn finish_download(app: &AppHandle, dest: &PathBuf, version: &str, signatu
             return;
         }
     };
-    if !verify_installer(&exe_bytes, signature, &pubkey) {
+    if !verify_installer_for_version(&exe_bytes, signature, &pubkey, version) {
         let _ = app.emit(
             "update-status",
             serde_json::json!({ "status": "error", "message": "安装包签名验证失败，已拒绝安装" }),
@@ -975,6 +1214,15 @@ pub async fn check_update(
     };
 
     let current = env!("CARGO_PKG_VERSION");
+    // 审计加固：版本号会参与文件名/URL/签名绑定，非法版本直接按错误处理（不当作"无更新"）。
+    if !is_valid_version(&latest.version) {
+        let msg = format!("检查更新失败: 更新信息版本号非法（{}）", latest.version);
+        let _ = app.emit("update-status", serde_json::json!({
+            "status": "error",
+            "message": msg,
+        }));
+        return Err(msg);
+    }
     // 正式渠道识别问题修复（v4.5.18）：latest 是 beta/alpha/rc（prerelease）时，
     // 只有用户开启"接收 Beta 版本"才提示更新；否则不打扰正式版用户。
     if !allow_beta && is_prerelease(&latest.version) {
@@ -1003,6 +1251,16 @@ pub async fn check_update(
         }));
         msg
     })?;
+    // 审计加固：签名必须绑定到该版本的文件名（trusted comment file:），否则不向用户展示可用更新，
+    // 避免前端拿无效签名去做 P2P 种子下载、或下载阶段才发现不匹配。
+    if !signature_binds_version(&platform.signature, &latest.version) {
+        let msg = "检查更新失败: 更新信息签名与版本不匹配，已拒绝".to_string();
+        let _ = app.emit("update-status", serde_json::json!({
+            "status": "error",
+            "message": msg,
+        }));
+        return Err(msg);
+    }
 
     let info = UpdateInfo {
         version: latest.version.clone(),
@@ -1068,6 +1326,24 @@ pub async fn download_and_install(
         }));
         msg
     })?;
+    // 2.1 审计加固：拒绝非法/旧版本（防降级/重放）、未开启 Beta 时的预发布版本，
+    // 以及未绑定版本/文件名的签名；与前端 check_update 的 allow_beta 语义保持一致。
+    if let Err(e) = validate_target_version(&latest.version, env!("CARGO_PKG_VERSION"), allow_beta) {
+        let msg = format!("更新信息校验失败: {}", e);
+        let _ = app.emit("update-status", serde_json::json!({
+            "status": "error",
+            "message": msg,
+        }));
+        return Err(msg);
+    }
+    if !signature_binds_version(&platform.signature, &latest.version) {
+        let msg = "更新信息签名与版本不匹配，已拒绝下载".to_string();
+        let _ = app.emit("update-status", serde_json::json!({
+            "status": "error",
+            "message": msg,
+        }));
+        return Err(msg);
+    }
 
     // 3. 启动后台下载任务（断点续传：目标临时文件已有完整分块时从该偏移继续）
     let dest = temp_dest_path(&latest.version);
@@ -1226,13 +1502,137 @@ fn read_stored_installer_meta(app: &AppHandle) -> Option<(String, String)> {
     ))
 }
 
-/// 本地安装包覆盖安装（v4.7.0）
+/// 校验本地安装包文件名并取出版本号（严格 `PomoSolo_<semver>_x64-setup.exe`）。
+fn validate_local_installer_filename(file_name: &str) -> Result<String, String> {
+    let ver = extract_installer_version(file_name).ok_or_else(|| {
+        "安装包文件名不符合规范（需为 PomoSolo_<版本>_x64-setup.exe），已拒绝安装".to_string()
+    })?;
+    if !is_valid_version(&ver) {
+        return Err(format!("安装包文件名中的版本号非法（{}），已拒绝安装", ver));
+    }
+    Ok(ver)
+}
+
+/// 读取同目录 `<exe>.sig` 签名（官方发布物可随安装包一起拷贝，离线可用）。
+fn read_sibling_sig(src: &Path) -> Option<String> {
+    let mut os = src.as_os_str().to_os_string();
+    os.push(".sig");
+    let sig_path = PathBuf::from(os);
+    fs::read_to_string(sig_path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 按来源优先级收集本地安装包候选签名：
+/// 本机留存 latest.json（版本一致）→ 同目录 `<exe>.sig` → 联网获取的对应 tag latest.json。
 ///
-/// 用户从文件选择器选中本地安装包后直接覆盖安装：
-/// - 复用 `/S /UPDATE` 静默升级模式（不卸载旧版，保留任务栏/开始菜单固定快捷方式）
-/// - 若文件名版本与本机留存 latest.json 匹配 → 校验 Ed25519 签名（失败拒绝）；
-///   不匹配/无留存记录 → 信任用户自选文件，直接安装
-/// - 安装前照常备份用户音乐目录
+/// 多来源只是逐一尝试（每个候选都必须通过版本绑定验签），不会放宽到"无签名也安装"。
+fn collect_local_signatures(
+    stored: Option<(String, String)>,
+    version: &str,
+    sibling_sig: Option<String>,
+    remote_sig: Option<String>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some((stored_ver, sig)) = stored {
+        if stored_ver == version {
+            let sig = sig.trim().to_string();
+            if !sig.is_empty() {
+                out.push(sig);
+            }
+        }
+    }
+    for sig in [sibling_sig, remote_sig].into_iter().flatten() {
+        let sig = sig.trim().to_string();
+        if !sig.is_empty() && !out.contains(&sig) {
+            out.push(sig);
+        }
+    }
+    out
+}
+
+/// 本地安装包验签入口：无候选签名或全部候选验签失败 → 明确拒绝（不启动安装器）。
+fn verify_local_installer_bytes(
+    bytes: &[u8],
+    version: &str,
+    pubkey_b64: &str,
+    candidates: &[String],
+) -> Result<(), String> {
+    if candidates.is_empty() {
+        return Err(
+            "无法获取该安装包的签名（本机无同版本留存、同目录无 .sig 且无法联网校验），已拒绝安装"
+                .to_string(),
+        );
+    }
+    if candidates
+        .iter()
+        .any(|sig| verify_installer_for_version(bytes, sig, pubkey_b64, version))
+    {
+        return Ok(());
+    }
+    Err("本地安装包签名验证失败（或签名与版本/文件名不匹配），已拒绝安装".to_string())
+}
+
+/// 对应版本 GitHub Release 的 latest.json 地址（CI 每个 tag release 都会上传该资产）。
+fn github_tag_latest_json_url(version: &str) -> String {
+    format!(
+        "https://github.com/liaowenqi123/PomoSolo/releases/download/v{}/latest.json",
+        version
+    )
+}
+
+/// 从 GitHub tag 的 latest.json 文本中取签名：校验 version 一致、url basename 为期望安装包名、
+/// 签名绑定该版本；任一不满足返回 None。
+fn remote_signature_from_latest_json(text: &str, version: &str) -> Option<String> {
+    let json: LatestJson = serde_json::from_str(text).ok()?;
+    if json.version != version {
+        return None;
+    }
+    let platform = json.platforms.get("windows-x86_64")?;
+    let base = platform.url.rsplit('/').next().unwrap_or("");
+    if base != installer_file_name(version) {
+        return None;
+    }
+    if !signature_binds_version(&platform.signature, version) {
+        return None;
+    }
+    Some(platform.signature.clone())
+}
+
+/// 通过 HTTPS（直连，不走用户系统代理）获取对应版本 tag 的 latest.json 签名。
+async fn fetch_remote_local_signature(version: &str) -> Option<String> {
+    if !is_valid_version(version) {
+        return None;
+    }
+    let url = github_tag_latest_json_url(version);
+    let resp = update_client(false)
+        .get(&url)
+        .header("User-Agent", "PomoSolo-Updater")
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let text = resp.text().await.ok()?;
+    remote_signature_from_latest_json(&text, version)
+}
+
+/// 本地安装包覆盖安装（v4.7.0；2026-12 审计加固：执行前必须拿到并验证签名）
+///
+/// 产品语义保持不变：允许用户自选**任意版本**（旧版回滚 / 新版离线安装）的官方安装包，
+/// 复用 `/S /UPDATE` 静默升级模式（不卸载旧版，保留任务栏/开始菜单固定快捷方式）。
+///
+/// 安全要求（拿不到签名或验签失败一律拒绝，不再"信任用户自选文件直接执行"）：
+/// 1. 文件名必须严格为 `PomoSolo_<semver>_x64-setup.exe`（阻断任意路径/改名 exe）；
+/// 2. 签名来源依次为：本机留存 `installers/latest.json`（版本一致，离线）→ 同目录
+///    `<exe>.sig`（官方签名，离线可拷贝）→ HTTPS 获取对应 GitHub tag 的 `latest.json`
+///    （校验 version 与 url basename 一致）；
+/// 3. `verify_installer_for_version`：文件签名 + global signature + key_id + trusted comment
+///    中 `file:` 与 `PomoSolo_<version>_x64-setup.exe` 一致；
+/// 4. 安装前照常备份用户音乐目录。
 #[tauri::command]
 pub async fn install_local_installer(app: AppHandle, path: String) -> Result<(), String> {
     if cfg!(debug_assertions) {
@@ -1250,27 +1650,59 @@ pub async fn install_local_installer(app: AppHandle, path: String) -> Result<(),
         }));
         return Err(msg);
     }
+    let file_name = src.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let version = match validate_local_installer_filename(file_name) {
+        Ok(v) => v,
+        Err(msg) => {
+            let _ = app.emit("update-status", serde_json::json!({
+                "status": "error",
+                "message": msg,
+            }));
+            return Err(msg);
+        }
+    };
+    let pubkey = match get_update_pubkey(&app) {
+        Ok(p) => p,
+        Err(msg) => {
+            let _ = app.emit("update-status", serde_json::json!({
+                "status": "error",
+                "message": msg,
+            }));
+            return Err(msg);
+        }
+    };
+    let bytes = match fs::read(&src) {
+        Ok(b) => b,
+        Err(e) => {
+            let msg = format!("读取安装包失败: {}", e);
+            let _ = app.emit("update-status", serde_json::json!({
+                "status": "error",
+                "message": msg,
+            }));
+            return Err(msg);
+        }
+    };
 
-    // 版本匹配时验签（本机留存的安装包是可信源；用户自选的其他版本信任用户）
-    if let Some(ver) = src
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(extract_installer_version)
-    {
-        if let Some((stored_ver, sig)) = read_stored_installer_meta(&app) {
-            if ver == stored_ver {
-                let pubkey = get_update_pubkey(&app)?;
-                let bytes = fs::read(&src).map_err(|e| format!("读取安装包失败: {}", e))?;
-                if !verify_installer(&bytes, &sig, &pubkey) {
-                    let msg = "本地安装包签名验证失败，已拒绝安装".to_string();
-                    let _ = app.emit("update-status", serde_json::json!({
-                        "status": "error",
-                        "message": msg,
-                    }));
-                    return Err(msg);
-                }
+    // 签名来源依次：本机留存 latest.json（版本一致）→ 同目录 .sig → GitHub 对应 tag 的 latest.json。
+    // 本地来源未通过时才联网，避免已有 .sig / 离线场景多等一次网络超时。
+    let stored_local = read_stored_installer_meta(&app);
+    let sibling_local = read_sibling_sig(&src);
+    let mut candidates = collect_local_signatures(stored_local, &version, sibling_local, None);
+    let local_ok = !candidates.is_empty()
+        && verify_local_installer_bytes(&bytes, &version, &pubkey, &candidates).is_ok();
+    if !local_ok {
+        if let Some(remote) = fetch_remote_local_signature(&version).await {
+            if !candidates.contains(&remote) {
+                candidates.push(remote);
             }
         }
+    }
+    if let Err(msg) = verify_local_installer_bytes(&bytes, &version, &pubkey, &candidates) {
+        let _ = app.emit("update-status", serde_json::json!({
+            "status": "error",
+            "message": msg,
+        }));
+        return Err(msg);
     }
 
     // 备份用户音乐（避免安装包覆盖），随后静默覆盖安装并重启应用
@@ -1290,8 +1722,9 @@ pub async fn install_local_installer(app: AppHandle, path: String) -> Result<(),
 // ── Phase 2：P2P 种子下载安装包 ──
 //
 // 前端（WebView2 原生 WebRTC）从在线种子拉取安装包分片后，经本命令逐片落盘；
-// 收齐后校验 Ed25519 签名（复用 download_and_install 的 verify_installer），
-// 通过则启动安装器并退出。失败/无种子由前端回退服务器/GitHub 下载。
+// 收齐后校验版本绑定签名（verify_installer_for_version：文件签名 + global signature +
+// trusted comment 的 file: 绑定版本），通过则启动安装器并退出。
+// 失败/无种子由前端回退服务器/GitHub 下载。
 //
 // 全局单会话：同一时间只允许一个种子下载（更新流程串行）。
 
@@ -1302,7 +1735,7 @@ struct SeedDownload {
     dest: PathBuf,
     /// 总片数（首片到达时由 meta 确定；未知为 0）
     total_chunks: u32,
-    /// 已收片数（DataChannel ordered，顺序到达，取 max 防重）
+    /// 已收片数（命令层已强制严格顺序；chunk_received 纯函数保留 max 语义供单测）
     received_chunks: u32,
     /// 已收字节数（进度上报用）
     received_bytes: u64,
@@ -1329,6 +1762,66 @@ fn chunk_received(sd: &mut SeedDownload, chunk_index: u32, total_chunks: u32) ->
     sd.total_chunks > 0 && sd.received_chunks >= sd.total_chunks
 }
 
+/// 种子分片单块上限（与 `update_seed_read_chunk` 的 256KB 分片一致，不接受超块）。
+const SEED_MAX_CHUNK_SIZE: usize = 256 * 1024;
+/// 种子安装包累计字节上限（安装包约 18MB；200MB 留足余量，同时挡住"持续小块写满磁盘"）。
+const SEED_MAX_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
+/// 种子分片总数上限（200MB / 256KB = 800 片；4096 留足余量）。
+const SEED_MAX_TOTAL_CHUNKS: u32 = 4096;
+
+/// 校验一片种子分片（纯函数，便于单测）：单块大小、累计字节、总片数、顺序 index。
+///
+/// 前端单连接顺序发送（index = 0,1,2,...），必须严格顺序：跳号/重复/乱序/超块/超总量
+/// 一律拒绝（调用方负责清会话并删临时文件），防止恶意种子用"小块 + index 不变"或
+/// "超大块"写满受害者磁盘。
+fn validate_seed_chunk(
+    sd: &SeedDownload,
+    chunk_len: usize,
+    chunk_index: u32,
+    total_chunks: u32,
+) -> Result<(), String> {
+    if total_chunks == 0 || total_chunks > SEED_MAX_TOTAL_CHUNKS {
+        return Err(format!(
+            "种子分片总数非法（{}），上限 {}",
+            total_chunks, SEED_MAX_TOTAL_CHUNKS
+        ));
+    }
+    if sd.total_chunks != 0 && sd.total_chunks != total_chunks {
+        return Err(format!(
+            "种子分片总数与首片不一致（已声明 {}，本片 {}）",
+            sd.total_chunks, total_chunks
+        ));
+    }
+    if chunk_len == 0 {
+        return Err("种子分片数据为空，已拒绝".to_string());
+    }
+    if chunk_len > SEED_MAX_CHUNK_SIZE {
+        return Err(format!(
+            "种子分片过大（{} 字节 > 上限 {} 字节），已拒绝",
+            chunk_len, SEED_MAX_CHUNK_SIZE
+        ));
+    }
+    if chunk_index >= total_chunks {
+        return Err(format!(
+            "种子分片序号越界（{} >= {}），已拒绝",
+            chunk_index, total_chunks
+        ));
+    }
+    if chunk_index != sd.received_chunks {
+        return Err(format!(
+            "种子分片序号不连续（期望 {}，收到 {}），已拒绝",
+            sd.received_chunks, chunk_index
+        ));
+    }
+    if sd.received_bytes.saturating_add(chunk_len as u64) > SEED_MAX_TOTAL_BYTES {
+        return Err(format!(
+            "种子下载累计字节超出上限（{} 字节），已中止",
+            SEED_MAX_TOTAL_BYTES
+        ));
+    }
+    Ok(())
+}
+
 /// 开始种子下载：预创建临时文件并初始化会话
 ///
 /// - `version`: 目标版本（决定临时文件名）
@@ -1343,6 +1836,18 @@ pub async fn update_seed_download_begin(
     }
     if version.is_empty() || signature.is_empty() {
         return Err("种子下载参数不完整".to_string());
+    }
+    // 审计加固：版本必须合法且严格新于当前版本（防降级/重放）；签名必须绑定该版本文件名
+    // （真实 latest.json 均满足；被控源/伪造参数在此被拒，避免下载后才失败或装入旧版）。
+    if !is_valid_version(&version) {
+        return Err(format!("非法版本号: {}", version));
+    }
+    if signature.len() > 8192 {
+        return Err("种子下载签名数据异常（过长）".to_string());
+    }
+    validate_newer_version(&version, env!("CARGO_PKG_VERSION"))?;
+    if !signature_binds_version(&signature, &version) {
+        return Err("种子下载签名与版本不匹配，已拒绝".to_string());
     }
     let dest = temp_dest_path(&version);
     // 预创建空文件（清掉上次残留），同时校验临时目录可写
@@ -1362,6 +1867,11 @@ pub async fn update_seed_download_begin(
 }
 
 /// 写入一片（前端 WebRTC 收到分片后调用）。收齐后自动校验签名并启动安装器。
+///
+/// 审计加固（2026-12）：
+/// - 单块 ≤ 256KB、累计 ≤ 200MB、总片数 ≤ 4096；
+/// - `chunk_index` 必须严格顺序（0,1,2,...），拒绝跳号/重复/乱序（前端单连接顺序发送，兼容）；
+/// - 校验失败立即清会话 + 删除临时文件并报错（不再无上限 append 到磁盘）。
 #[tauri::command]
 pub async fn update_seed_download_chunk(
     app: AppHandle,
@@ -1373,14 +1883,35 @@ pub async fn update_seed_download_chunk(
     let sd = guard
         .as_mut()
         .ok_or_else(|| "更新种子下载未初始化".to_string())?;
-    let mut file = tokio::fs::OpenOptions::new()
+    if let Err(e) = validate_seed_chunk(sd, chunk.len(), chunk_index, total_chunks) {
+        let dest = guard.take().map(|s| s.dest);
+        drop(guard);
+        if let Some(dest) = dest {
+            let _ = tokio::fs::remove_file(&dest).await;
+        }
+        return Err(e);
+    }
+    let dest = sd.dest.clone();
+    let mut file = match tokio::fs::OpenOptions::new()
         .append(true)
-        .open(&sd.dest)
+        .open(&dest)
         .await
-        .map_err(|e| format!("打开临时文件失败: {}", e))?;
-    file.write_all(&chunk)
-        .await
-        .map_err(|e| format!("写入临时文件失败: {}", e))?;
+    {
+        Ok(f) => f,
+        Err(e) => {
+            *guard = None;
+            drop(guard);
+            let _ = tokio::fs::remove_file(&dest).await;
+            return Err(format!("打开临时文件失败: {}", e));
+        }
+    };
+    if let Err(e) = file.write_all(&chunk).await {
+        drop(file);
+        *guard = None;
+        drop(guard);
+        let _ = tokio::fs::remove_file(&dest).await;
+        return Err(format!("写入临时文件失败: {}", e));
+    }
     drop(file);
     sd.received_bytes = sd.received_bytes.saturating_add(chunk.len() as u64);
     let complete = chunk_received(sd, chunk_index, total_chunks);
@@ -1442,8 +1973,8 @@ pub async fn update_seed_read_chunk(
     if cfg!(debug_assertions) {
         return Err("开发模式不支持分享安装包".to_string());
     }
-    if version.is_empty() {
-        return Err("版本号为空".to_string());
+    if !is_valid_version(&version) {
+        return Err(format!("非法版本号: {}", version));
     }
     let path = installer_store_path(&app, &version)?;
     let bytes = fs::read(&path).map_err(|e| format!("读取安装包失败: {}", e))?;
@@ -1469,20 +2000,37 @@ pub async fn update_seed_has_installer(app: AppHandle, version: String) -> Resul
     if cfg!(debug_assertions) {
         return Ok(false);
     }
+    if !is_valid_version(&version) {
+        return Ok(false);
+    }
     Ok(installer_store_path(&app, &version)?.exists())
 }
 
 /// 种子下载收齐后的收尾：校验签名 → 留存安装包 → 启动安装器 → 退出应用
+///
+/// 审计加固（2026-12）：安装前校验版本严格新于当前版本（防降级/重放），并使用
+/// `verify_installer_for_version` 校验文件签名 + global signature + `trusted comment
+/// file:` == `PomoSolo_<version>_x64-setup.exe`；任何失败都删除临时文件并拒绝安装。
 async fn finish_seed_install(
     app: &AppHandle,
     dest: &PathBuf,
     signature: &str,
     version: &str,
 ) -> Result<(), String> {
-    let pubkey = get_update_pubkey(app)?;
-    let exe_bytes = fs::read(dest).map_err(|e| format!("读取安装包失败: {}", e))?;
-    if !verify_installer(&exe_bytes, signature, &pubkey) {
-        let msg = "安装包签名验证失败，已拒绝安装".to_string();
+    let check = (|| -> Result<(), String> {
+        validate_newer_version(version, env!("CARGO_PKG_VERSION"))?;
+        let pubkey = get_update_pubkey(app)?;
+        if !signature_binds_version(signature, version) {
+            return Err("安装包签名与版本不匹配，已拒绝安装".to_string());
+        }
+        let exe_bytes = fs::read(dest).map_err(|e| format!("读取安装包失败: {}", e))?;
+        if !verify_installer_for_version(&exe_bytes, signature, &pubkey, version) {
+            return Err("安装包签名验证失败，已拒绝安装".to_string());
+        }
+        Ok(())
+    })();
+    if let Err(msg) = check {
+        let _ = fs::remove_file(dest); // 失败文件不可续传/不可留存
         let _ = app.emit("update-status", serde_json::json!({
             "status": "error",
             "message": msg,
@@ -2110,6 +2658,545 @@ mod tests {
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json["signature"], "dW50cnVzdGVk...");
         assert_eq!(json["version"], "4.6.0-beta.0");
+    }
+
+    // ===== 审计加固（2026-12）：版本校验 / minisign 绑定验签 / 种子分片上限 / 本地安装包签名来源 =====
+
+    const TEST_KEY_ID: [u8; 8] = [0xfb, 0x21, 0xb5, 0xed, 0x19, 0xdf, 0xef, 0x70];
+    /// tauri.conf.json plugins.updater.pubkey 的原文（与真实发布物签名配套使用）。
+    const REAL_TAURI_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDcwRUZERjE5RURCNTIxRkIKUldUN0liWHRHZC92Y0U1NnoxUXBGWFl1aG5BdVkwY2c4eHBEN1h5dm1qQlVLSzdmQWRWQmdqS3MK";
+
+    /// 构造符合 minisign 规范的 tauri 预哈希签名（含 trusted comment + 正确的 global signature）。
+    ///
+    /// global signature = Ed25519(primary_signature || trusted_comment_content)，
+    /// 与 minisign-verify 0.2.5 的校验语义一致。
+    fn make_minisign_sig_b64(
+        keypair: &SigningKey,
+        data: &[u8],
+        trusted_file: &str,
+        key_id: [u8; 8],
+        corrupt_global: bool,
+    ) -> String {
+        use blake2::digest::{Update, VariableOutput};
+        let mut hasher = blake2::Blake2bVar::new(64).unwrap();
+        hasher.update(data);
+        let mut h = [0u8; 64];
+        hasher.finalize_variable(&mut h).unwrap();
+        let sig = keypair.sign(&h);
+        let mut bin1 = Vec::with_capacity(74);
+        bin1.extend_from_slice(&[0x45, 0x44]); // "ED" = 预哈希模式
+        bin1.extend_from_slice(&key_id);
+        bin1.extend_from_slice(&sig.to_bytes());
+        assert_eq!(bin1.len(), 74);
+        let trusted = format!("timestamp:1700000000\tfile:{}", trusted_file);
+        let mut global_msg = Vec::with_capacity(64 + trusted.len());
+        global_msg.extend_from_slice(&sig.to_bytes());
+        global_msg.extend_from_slice(trusted.as_bytes());
+        let global_sig = if corrupt_global {
+            [0u8; 64]
+        } else {
+            keypair.sign(&global_msg).to_bytes()
+        };
+        let text = format!(
+            "untrusted comment: signature from tauri secret key\n{}\ntrusted comment: {}\n{}\n",
+            B64.encode(&bin1),
+            trusted,
+            B64.encode(global_sig)
+        );
+        B64.encode(text.as_bytes())
+    }
+
+    #[test]
+    fn test_is_valid_version_accepts_release_and_beta() {
+        for v in ["4.1.1", "4.6.0-beta.0", "4.8.0-rc.1", "10.0.0", "4.5.14.1"] {
+            assert!(is_valid_version(v), "应接受合法版本号 {v}");
+        }
+    }
+
+    #[test]
+    fn test_is_valid_version_rejects_path_and_garbage() {
+        for v in [
+            "",
+            " ",
+            "v4.8.0",
+            "../4.8.0",
+            "4.8.0/../x",
+            "..\\evil",
+            "4.8.0\\evil",
+            "4.8.0 ",
+            "4.8.0\n",
+            "4.8..0",
+            "4.8.0.",
+            "4.8.0-",
+            "4.8.0:evil",
+            "４.８.０",
+        ] {
+            assert!(!is_valid_version(v), "应拒绝非法版本号 {v:?}");
+        }
+        assert!(!is_valid_version(&"1".repeat(65)), "超长版本号应拒绝");
+    }
+
+    #[test]
+    fn test_validate_newer_version_rejects_old_and_same() {
+        assert!(validate_newer_version("4.8.1", "4.8.0").is_ok());
+        assert!(validate_newer_version("4.9.0-beta.0", "4.8.0").is_ok());
+        // 同版本 / 旧版本 / 同版本 beta → 拒绝（防降级/重放）
+        assert!(validate_newer_version("4.8.0", "4.8.0").is_err());
+        assert!(validate_newer_version("4.7.12", "4.8.0").is_err());
+        assert!(validate_newer_version("4.8.0-beta.0", "4.8.0").is_err());
+        // 非法版本号
+        assert!(validate_newer_version("../9.9.9", "4.8.0").is_err());
+        assert!(validate_newer_version("", "4.8.0").is_err());
+    }
+
+    #[test]
+    fn test_validate_target_version_beta_gate() {
+        // 未开启 Beta：新 minor 的 prerelease 也要拒绝；开启后允许
+        assert!(validate_target_version("4.9.0-beta.0", "4.8.0", false).is_err());
+        assert!(validate_target_version("4.9.0-beta.0", "4.8.0", true).is_ok());
+        // 正式版不受 Beta 开关影响
+        assert!(validate_target_version("4.9.0", "4.8.0", false).is_ok());
+        assert!(validate_target_version("4.9.0", "4.8.0", true).is_ok());
+        // 即使开启 Beta，也不能"升级"到同版本或旧版本
+        assert!(validate_target_version("4.8.0", "4.8.0", true).is_err());
+        assert!(validate_target_version("4.7.12", "4.8.0", true).is_err());
+    }
+
+    #[test]
+    fn test_verify_installer_for_version_accepts_bound_signature() {
+        let keypair = SigningKey::from_bytes(&[7u8; 32]);
+        let data = b"installer bytes for 4.6.0";
+        let sig = make_minisign_sig_b64(
+            &keypair,
+            data,
+            "PomoSolo_4.6.0_x64-setup.exe",
+            TEST_KEY_ID,
+            false,
+        );
+        let pubkey = make_pubkey_b64(&keypair);
+        assert!(verify_installer_for_version(data, &sig, &pubkey, "4.6.0"));
+        assert!(signature_binds_version(&sig, "4.6.0"));
+        // trusted comment 的 file 字段应被正确解析
+        let parsed = parse_minisign_signature(&sig).expect("签名应可解析");
+        assert_eq!(
+            trusted_comment_file(&parsed.trusted_comment),
+            Some("PomoSolo_4.6.0_x64-setup.exe")
+        );
+        assert!(parsed.prehashed);
+    }
+
+    #[test]
+    fn test_verify_installer_for_version_rejects_version_mismatch() {
+        let keypair = SigningKey::from_bytes(&[7u8; 32]);
+        let data = b"installer bytes for 4.6.0";
+        let sig = make_minisign_sig_b64(
+            &keypair,
+            data,
+            "PomoSolo_4.6.0_x64-setup.exe",
+            TEST_KEY_ID,
+            false,
+        );
+        let pubkey = make_pubkey_b64(&keypair);
+        // 同一文件/签名不能冒充其它版本安装（防降级/重放的核心绑定）
+        assert!(!verify_installer_for_version(data, &sig, &pubkey, "4.6.1"));
+        assert!(!verify_installer_for_version(data, &sig, &pubkey, "4.5.16"));
+        assert!(!signature_binds_version(&sig, "4.6.1"));
+        // 非法期望版本
+        assert!(!verify_installer_for_version(data, &sig, &pubkey, "../4.6.0"));
+        assert!(!signature_binds_version(&sig, "../4.6.0"));
+    }
+
+    #[test]
+    fn test_verify_installer_for_version_rejects_tampering_and_bad_global_sig() {
+        let keypair = SigningKey::from_bytes(&[7u8; 32]);
+        let data = b"installer bytes for 4.6.0";
+        let sig = make_minisign_sig_b64(
+            &keypair,
+            data,
+            "PomoSolo_4.6.0_x64-setup.exe",
+            TEST_KEY_ID,
+            false,
+        );
+        let pubkey = make_pubkey_b64(&keypair);
+        // 内容被篡改
+        assert!(!verify_installer_for_version(b"tampered", &sig, &pubkey, "4.6.0"));
+        // global signature 被破坏：即使主签名/文件有效也必须拒绝（保护 trusted comment）
+        let bad_global = make_minisign_sig_b64(
+            &keypair,
+            data,
+            "PomoSolo_4.6.0_x64-setup.exe",
+            TEST_KEY_ID,
+            true,
+        );
+        assert!(!verify_installer_for_version(data, &bad_global, &pubkey, "4.6.0"));
+        // 篡改 trusted comment 的 file 字段但沿用旧 global signature → global 校验失败
+        let text = String::from_utf8(B64.decode(&sig).unwrap()).unwrap();
+        let tampered_text = text.replace(
+            "file:PomoSolo_4.6.0_x64-setup.exe",
+            "file:PomoSolo_4.6.1_x64-setup.exe",
+        );
+        let tampered_sig = B64.encode(tampered_text.as_bytes());
+        assert!(!verify_installer_for_version(data, &tampered_sig, &pubkey, "4.6.1"));
+        // 旧 verify_installer 行为保留：其不校验 trusted comment/global，主签名正确仍通过
+        assert!(verify_installer(data, &bad_global, &pubkey));
+    }
+
+    #[test]
+    fn test_verify_installer_for_version_rejects_wrong_key_id_and_legacy_raw() {
+        let keypair = SigningKey::from_bytes(&[7u8; 32]);
+        let data = b"installer bytes for 4.6.0";
+        let pubkey = make_pubkey_b64(&keypair);
+        // key_id 与公钥不匹配
+        let wrong_key_id = make_minisign_sig_b64(
+            &keypair,
+            data,
+            "PomoSolo_4.6.0_x64-setup.exe",
+            [1, 2, 3, 4, 5, 6, 7, 8],
+            false,
+        );
+        assert!(!verify_installer_for_version(data, &wrong_key_id, &pubkey, "4.6.0"));
+        // 裸 64 字节直签无法绑定版本 → 版本绑定路径拒绝；旧 verify_installer 仍兼容
+        let raw = B64.encode(keypair.sign(data).to_bytes());
+        assert!(!verify_installer_for_version(data, &raw, &pubkey, "4.6.0"));
+        assert!(verify_installer(data, &raw, &pubkey));
+        // 非签名文本
+        assert!(!verify_installer_for_version(data, "not-base64!!!", &pubkey, "4.6.0"));
+        assert!(!verify_installer_for_version(data, "", &pubkey, "4.6.0"));
+    }
+
+    #[test]
+    fn test_validate_seed_chunk_accepts_sequential_flow() {
+        let mut sd = new_seed_download();
+        assert!(validate_seed_chunk(&sd, 1024, 0, 3).is_ok());
+        assert!(!chunk_received(&mut sd, 0, 3));
+        assert!(validate_seed_chunk(&sd, 1024, 1, 3).is_ok());
+        assert!(!chunk_received(&mut sd, 1, 3));
+        assert!(validate_seed_chunk(&sd, 512, 2, 3).is_ok());
+        // 第 3 片（index=2）到达 → 收齐
+        assert!(chunk_received(&mut sd, 2, 3));
+    }
+
+    #[test]
+    fn test_validate_seed_chunk_rejects_oversized_and_empty() {
+        let sd = new_seed_download();
+        let e = validate_seed_chunk(&sd, SEED_MAX_CHUNK_SIZE + 1, 0, 3).unwrap_err();
+        assert!(e.contains("过大"), "应提示分片过大: {e}");
+        let e = validate_seed_chunk(&sd, 0, 0, 3).unwrap_err();
+        assert!(e.contains("为空"), "应提示分片为空: {e}");
+        // 恰好 256KB 允许（真实种子端分片大小）
+        assert!(validate_seed_chunk(&sd, SEED_MAX_CHUNK_SIZE, 0, 3).is_ok());
+    }
+
+    #[test]
+    fn test_validate_seed_chunk_rejects_skip_and_duplicate_index() {
+        let mut sd = new_seed_download();
+        // 跳号：期望 0，收到 1
+        let e = validate_seed_chunk(&sd, 10, 1, 3).unwrap_err();
+        assert!(e.contains("不连续"), "跳号应拒绝: {e}");
+        // 先收第 0 片，再重复 index=0
+        assert!(validate_seed_chunk(&sd, 10, 0, 3).is_ok());
+        chunk_received(&mut sd, 0, 3);
+        let e = validate_seed_chunk(&sd, 10, 0, 3).unwrap_err();
+        assert!(e.contains("不连续"), "重复 index 应拒绝: {e}");
+        // 乱序：期望 1，收到 2
+        let e = validate_seed_chunk(&sd, 10, 2, 3).unwrap_err();
+        assert!(e.contains("不连续"), "乱序应拒绝: {e}");
+        // index >= total
+        let e = validate_seed_chunk(&sd, 10, 3, 3).unwrap_err();
+        assert!(e.contains("越界"), "越界 index 应拒绝: {e}");
+    }
+
+    #[test]
+    fn test_validate_seed_chunk_rejects_total_chunks_bounds_and_mismatch() {
+        let sd = new_seed_download();
+        assert!(validate_seed_chunk(&sd, 10, 0, 0)
+            .unwrap_err()
+            .contains("总数非法"));
+        assert!(validate_seed_chunk(&sd, 10, 0, SEED_MAX_TOTAL_CHUNKS + 1)
+            .unwrap_err()
+            .contains("总数非法"));
+        // 首片声明 3 片后，后续片改口 4 片 → 拒绝
+        let mut sd = new_seed_download();
+        chunk_received(&mut sd, 0, 3);
+        let e = validate_seed_chunk(&sd, 10, 1, 4).unwrap_err();
+        assert!(e.contains("不一致"), "总片数变化应拒绝: {e}");
+    }
+
+    #[test]
+    fn test_validate_seed_chunk_rejects_total_bytes_overflow() {
+        let mut sd = new_seed_download();
+        sd.total_chunks = 100;
+        sd.received_chunks = 99;
+        sd.received_bytes = SEED_MAX_TOTAL_BYTES - 10;
+        // 累计恰好到上限：允许
+        assert!(validate_seed_chunk(&sd, 10, 99, 100).is_ok());
+        // 超 1 字节：拒绝
+        let e = validate_seed_chunk(&sd, 11, 99, 100).unwrap_err();
+        assert!(e.contains("上限"), "超总量应拒绝: {e}");
+    }
+
+    #[test]
+    fn test_seed_chunk_limits_are_sane_for_real_installer() {
+        // 真实安装包 ~18MB / 256KB ≈ 70 片，应远低于上限；上限本身必须自洽。
+        assert_eq!(SEED_MAX_CHUNK_SIZE, 256 * 1024);
+        assert!(SEED_MAX_TOTAL_BYTES >= 100 * 1024 * 1024);
+        assert!(
+            SEED_MAX_TOTAL_CHUNKS as u64 * SEED_MAX_CHUNK_SIZE as u64 >= SEED_MAX_TOTAL_BYTES,
+            "总片数上限不应小于 总字节/单块 的比值"
+        );
+    }
+
+    #[test]
+    fn test_validate_local_installer_filename_accepts_official_names() {
+        assert_eq!(
+            validate_local_installer_filename("PomoSolo_4.1.1_x64-setup.exe").unwrap(),
+            "4.1.1"
+        );
+        assert_eq!(
+            validate_local_installer_filename("PomoSolo_4.8.0-beta.0_x64-setup.exe").unwrap(),
+            "4.8.0-beta.0"
+        );
+    }
+
+    #[test]
+    fn test_validate_local_installer_filename_rejects_bad_names() {
+        for name in [
+            "evil.exe",
+            "PomoSolo_4.1.1_x64-setup.exe.bak",
+            "PomoSolo__x64-setup.exe",
+            "PomoSolo_4.1.1/../x_x64-setup.exe",
+            "PomoSolo_..\\evil_x64-setup.exe",
+            "pomosolo_4.1.1_x64-setup.exe",
+            "PomoSolo_4.1.1_x64-setup.EXE",
+            "",
+        ] {
+            assert!(
+                validate_local_installer_filename(name).is_err(),
+                "应拒绝非法安装包名 {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_collect_local_signatures_prefers_stored_then_sibling_then_remote() {
+        let stored = Some(("4.1.1".to_string(), "sig-stored".to_string()));
+        let c = collect_local_signatures(
+            stored,
+            "4.1.1",
+            Some("sig-sibling".into()),
+            Some("sig-remote".into()),
+        );
+        assert_eq!(c, vec!["sig-stored", "sig-sibling", "sig-remote"]);
+        // 留存 latest.json 的版本与所选安装包不一致 → 不采用该签名
+        let c = collect_local_signatures(
+            Some(("4.0.0".into(), "sig-old".into())),
+            "4.1.1",
+            None,
+            None,
+        );
+        assert!(c.is_empty());
+        // 去重：同目录 .sig 与远端取值相同只保留一份
+        let c = collect_local_signatures(None, "4.1.1", Some("same".into()), Some("same".into()));
+        assert_eq!(c, vec!["same"]);
+    }
+
+    #[test]
+    fn test_verify_local_installer_bytes_requires_signature() {
+        let keypair = SigningKey::from_bytes(&[11u8; 32]);
+        let data = b"local installer payload";
+        let pubkey = make_pubkey_b64(&keypair);
+        // 无候选（离线且无 .sig、无留存）→ 明确拒绝，绝不"信任用户自选文件"
+        let e = verify_local_installer_bytes(data, "4.1.1", &pubkey, &[]).unwrap_err();
+        assert!(e.contains("无法获取该安装包的签名"), "{e}");
+        // 候选签名绑定的是其它文件名（错版本）→ 拒绝
+        let bad = make_minisign_sig_b64(
+            &keypair,
+            data,
+            "PomoSolo_4.1.0_x64-setup.exe",
+            TEST_KEY_ID,
+            false,
+        );
+        let e = verify_local_installer_bytes(data, "4.1.1", &pubkey, &[bad.clone()]).unwrap_err();
+        assert!(e.contains("签名验证失败"), "{e}");
+        // 候选之一通过即可（本机留存版本不符时可由 .sig / 远端签名兜底）
+        let good = make_minisign_sig_b64(
+            &keypair,
+            data,
+            "PomoSolo_4.1.1_x64-setup.exe",
+            TEST_KEY_ID,
+            false,
+        );
+        assert!(verify_local_installer_bytes(data, "4.1.1", &pubkey, &[bad, good]).is_ok());
+    }
+
+    #[test]
+    fn test_github_tag_latest_json_url_is_versioned() {
+        assert_eq!(
+            github_tag_latest_json_url("4.1.1"),
+            "https://github.com/liaowenqi123/PomoSolo/releases/download/v4.1.1/latest.json"
+        );
+        assert_eq!(
+            github_tag_latest_json_url("4.8.0-beta.0"),
+            "https://github.com/liaowenqi123/PomoSolo/releases/download/v4.8.0-beta.0/latest.json"
+        );
+    }
+
+    #[test]
+    fn test_remote_signature_from_latest_json_validates_version_and_basename() {
+        let keypair = SigningKey::from_bytes(&[12u8; 32]);
+        let sig = make_minisign_sig_b64(
+            &keypair,
+            b"x",
+            "PomoSolo_4.1.1_x64-setup.exe",
+            TEST_KEY_ID,
+            false,
+        );
+        let json = serde_json::json!({
+            "version": "4.1.1",
+            "notes": "old release",
+            "pub_date": "2026-01-01T00:00:00Z",
+            "platforms": {
+                "windows-x86_64": {
+                    "url": "https://github.com/liaowenqi123/PomoSolo/releases/download/v4.1.1/PomoSolo_4.1.1_x64-setup.exe",
+                    "signature": sig.clone()
+                }
+            }
+        })
+        .to_string();
+        assert!(remote_signature_from_latest_json(&json, "4.1.1").is_some());
+        // 期望版本不同 → 拒绝
+        assert!(remote_signature_from_latest_json(&json, "4.1.2").is_none());
+        // url basename 与期望安装包名不一致 → 拒绝
+        let bad_url = json.replace(
+            "PomoSolo_4.1.1_x64-setup.exe",
+            "evil_x64-setup.exe",
+        );
+        assert!(remote_signature_from_latest_json(&bad_url, "4.1.1").is_none());
+        // version 字段与期望版本不一致 → 拒绝
+        let bad_ver = json.replace("\"version\":\"4.1.1\"", "\"version\":\"4.1.2\"");
+        assert!(remote_signature_from_latest_json(&bad_ver, "4.1.1").is_none());
+        // 签名未绑定该版本文件名 → 拒绝
+        let sig_other = make_minisign_sig_b64(
+            &keypair,
+            b"x",
+            "PomoSolo_4.1.2_x64-setup.exe",
+            TEST_KEY_ID,
+            false,
+        );
+        let bad_sig = json.replace(&sig, &sig_other);
+        assert!(remote_signature_from_latest_json(&bad_sig, "4.1.1").is_none());
+        // 非法 JSON / 缺平台
+        assert!(remote_signature_from_latest_json("not json", "4.1.1").is_none());
+        assert!(
+            remote_signature_from_latest_json(r#"{"version":"4.1.1","platforms":{}}"#, "4.1.1")
+                .is_none()
+        );
+    }
+
+    /// 真实旧发布物离线验签（本机 `deprecated/old-builds/` 归档；该目录不入库，
+    /// 缺失时跳过，不阻塞 CI / 其他克隆）。
+    ///
+    /// 覆盖：
+    /// - `PomoSolo_4.1.0_x64-setup.exe` + `.sig`：完整版本绑定验签通过（trusted comment /
+    ///   global signature / 文件主签名）；同一签名不能冒充 4.1.1；旧 `verify_installer` 兼容。
+    /// - `PomoSolo_4.1.1_x64-setup.exe.sig`：验证 trusted comment 绑定 + global signature
+    ///   （该 .sig 本身真实有效）；归档的 4.1.1 exe 本机与 .sig 不匹配（旧 `verify_installer`
+    ///   同样失败），故不把它当作"整包应通过"的夹具；若后续替换为匹配 exe 则自动转为完整通过。
+    #[test]
+    fn test_real_old_installers_offline_verification() {
+        let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() else {
+            return;
+        };
+        let dir = root.join("deprecated").join("old-builds");
+
+        // ── (A) 4.1.0：真实且自洽的发布物（exe + sig）→ 完整验签通过 ──
+        let exe_410 = dir.join("PomoSolo_4.1.0_x64-setup.exe");
+        let sig_410_path = dir.join("PomoSolo_4.1.0_x64-setup.exe.sig");
+        if exe_410.is_file() && sig_410_path.is_file() {
+            let sig = fs::read_to_string(&sig_410_path).expect("读取 4.1.0 .sig 失败");
+            let sig = sig.trim();
+            // 大安装包只读取一次
+            let bytes = fs::read(&exe_410).expect("读取 4.1.0 安装包失败");
+            assert!(signature_binds_version(sig, "4.1.0"));
+            let parsed = parse_minisign_signature(sig).expect("4.1.0 签名应可解析");
+            assert!(parsed.prehashed, "tauri 签名为预哈希模式（ED）");
+            assert_eq!(
+                trusted_comment_file(&parsed.trusted_comment),
+                Some("PomoSolo_4.1.0_x64-setup.exe")
+            );
+            assert!(verify_minisign_header(sig, REAL_TAURI_PUBKEY));
+            assert!(
+                verify_installer_for_version(&bytes, sig, REAL_TAURI_PUBKEY, "4.1.0"),
+                "真实 4.1.0 安装包应在版本绑定验签下通过"
+            );
+            // 同一签名不能冒充其它版本（防降级/重放）
+            assert!(!verify_installer_for_version(&bytes, sig, REAL_TAURI_PUBKEY, "4.1.1"));
+            assert!(!verify_installer_for_version(&bytes, sig, REAL_TAURI_PUBKEY, "4.0.0"));
+            // 旧 verify_installer 兼容行为保留（忽略 trusted comment/global，主签名仍通过）
+            assert!(verify_installer(&bytes, sig, REAL_TAURI_PUBKEY));
+        } else {
+            eprintln!("[skip] 未找到 deprecated/old-builds 的 4.1.0 exe/.sig，跳过该组离线验签");
+        }
+
+        // ── (B) 4.1.1：指定 fixture 的 .sig 真实有效（trusted comment + global signature）──
+        let sig_411_path = dir.join("PomoSolo_4.1.1_x64-setup.exe.sig");
+        let exe_411 = dir.join("PomoSolo_4.1.1_x64-setup.exe");
+        if sig_411_path.is_file() {
+            let sig = fs::read_to_string(&sig_411_path).expect("读取 4.1.1 .sig 失败");
+            let sig = sig.trim();
+            assert!(signature_binds_version(sig, "4.1.1"));
+            let parsed = parse_minisign_signature(sig).expect("4.1.1 签名应可解析");
+            assert!(parsed.prehashed);
+            assert_eq!(
+                trusted_comment_file(&parsed.trusted_comment),
+                Some("PomoSolo_4.1.1_x64-setup.exe")
+            );
+            // trusted comment + global signature 校验（不依赖 exe 内容）
+            assert!(
+                verify_minisign_header(sig, REAL_TAURI_PUBKEY),
+                "4.1.1 .sig 的 global signature 应与 tauri 公钥匹配"
+            );
+            if exe_411.is_file() {
+                let bytes = fs::read(&exe_411).expect("读取 4.1.1 安装包失败");
+                // 归档 4.1.1 exe 目前与 .sig 不匹配（旧 verify_installer 同样 false）。
+                // 若某天归档替换为匹配 exe，则自动要求版本绑定验签通过。
+                if verify_installer(&bytes, sig, REAL_TAURI_PUBKEY) {
+                    assert!(verify_installer_for_version(&bytes, sig, REAL_TAURI_PUBKEY, "4.1.1"));
+                    assert!(!verify_installer_for_version(&bytes, sig, REAL_TAURI_PUBKEY, "4.1.0"));
+                } else {
+                    assert!(!verify_installer_for_version(&bytes, sig, REAL_TAURI_PUBKEY, "4.1.1"));
+                    eprintln!(
+                        "[note] 归档 deprecated/old-builds/PomoSolo_4.1.1_x64-setup.exe 与其 .sig 不匹配（旧 verify_installer 亦失败）；4.1.1 仅验证 .sig 的 trusted comment/global signature"
+                    );
+                }
+            }
+        } else {
+            eprintln!("[skip] 未找到 deprecated/old-builds 的 4.1.1 .sig，跳过该组离线验签");
+        }
+    }
+
+    /// 真实 4.5.16 的 latest.json 夹具（GitHub / 服务器两版）：签名 trusted comment 必须绑定
+    /// 到对应版本文件名，否则加固后的 `check_update` 会拒绝真实更新源。
+    #[test]
+    fn test_real_latest_json_signature_binds_version() {
+        for (label, raw) in [
+            ("github", REAL_GITHUB_LATEST_JSON),
+            ("server", REAL_SERVER_LATEST_JSON),
+        ] {
+            let j: LatestJson = serde_json::from_str(raw).expect("真实 latest.json 应可解析");
+            let p = j.windows_platform().expect("应含 windows-x86_64");
+            assert!(
+                signature_binds_version(&p.signature, &j.version),
+                "{label} 真实 latest.json 的签名应绑定版本 {}",
+                j.version
+            );
+            // key_id + global signature 也应是真实有效的（与 tauri 公钥匹配）
+            assert!(
+                verify_minisign_header(&p.signature, REAL_TAURI_PUBKEY),
+                "{label} 真实 latest.json 的 global signature 应有效"
+            );
+            assert!(!signature_binds_version(&p.signature, "4.5.17"));
+        }
     }
 }
 

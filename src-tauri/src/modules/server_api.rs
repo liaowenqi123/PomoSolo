@@ -234,11 +234,19 @@ pub fn parse_json(body: &str) -> Result<serde_json::Value, String> {
 }
 
 /// 截断长字符串（用于错误信息展示）
+///
+/// 注意：`max` 是**字节上限**，但必须落在 UTF-8 字符边界上。
+/// 旧实现直接 `&s[..max]`，非 JSON 响应里含中文且长度 > 200 字节时
+/// 会在运行时 panic（release 配置 panic=abort → 应用直接闪退）。
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
     } else {
-        format!("{}...", &s[..max])
+        let mut end = max.min(s.len());
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &s[..end])
     }
 }
 
@@ -263,6 +271,22 @@ mod tests {
         let t = truncate(&long, 200);
         assert_eq!(t.len(), 203); // 200 + "..."
         assert!(t.ends_with("..."));
+    }
+
+    #[test]
+    fn test_truncate_does_not_panic_on_utf8_boundary() {
+        // 每个汉字 3 字节：200 不是 3 的倍数 → 必须回退到最近字符边界
+        let long = "中文错误响应".repeat(50);
+        let t = truncate(&long, 200);
+        assert!(t.ends_with("..."));
+        assert!(t.trim_end_matches("...").len() <= 200);
+        // 结果必须是合法 UTF-8 且不包含替换字符
+        assert!(!t.contains('\u{FFFD}'));
+        // 边界值：max 正好在字符中间、0、1 都不应 panic
+        assert_eq!(truncate("中文", 0), "...");
+        assert_eq!(truncate("中文", 1), "...");
+        assert_eq!(truncate("中文", 2), "...");
+        assert_eq!(truncate("中文", 3), "中...");
     }
 
     #[test]

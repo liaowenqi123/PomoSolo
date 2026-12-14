@@ -42,10 +42,14 @@ fn intercept_close_to_exit_mini_mode(app: &tauri::App) {
         None => return,
     };
     main_window.on_window_event(move |event| {
-        if let tauri::WindowEvent::CloseRequested { .. } = event {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
             let state = handle.state::<crate::state::AppState>();
-            if *state.mini_mode_active.lock().unwrap() {
-                // 在迷你模式下：退出迷你模式 + 前端同步关闭页面
+            let mini_active = *state.mini_mode_active.lock().unwrap();
+            if mini_active {
+                // 在迷你模式下：拦截真正的关闭（否则主窗被销毁 → 运行中的计时直接丢失），
+                // 只退出迷你模式；随后再按关闭才真正退出应用。
+                api.prevent_close();
+                *state.mini_mode_active.lock().unwrap() = false;
                 let h = handle.clone();
                 tauri::async_runtime::spawn(async move {
                     commands::window::exit_mini_mode(h).await;

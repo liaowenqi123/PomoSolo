@@ -77,6 +77,18 @@ pub(crate) fn clean_filename(name: &str) -> String {
     re.replace_all(name, "").to_string()
 }
 
+/// 取字符串末尾最多 `max_bytes` 字节（保证 UTF-8 字符边界，不 panic）
+fn tail_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
 /// 构建复用的 HTTP 客户端（不带 Cookie，Cookie 在每个请求中单独添加）
 fn build_client() -> Result<Client, String> {
     Client::builder()
@@ -739,11 +751,8 @@ pub async fn convert_to_mp3(
 
     if !result.status.success() {
         let stderr = String::from_utf8_lossy(&result.stderr);
-        let tail = if stderr.len() > 400 {
-            &stderr[stderr.len() - 400..]
-        } else {
-            &stderr
-        };
+        // ffmpeg 的报错可能是中文路径/日志：不能用字节下标直接切（可能 panic）
+        let tail = tail_bytes(&stderr, 400);
         return Err(format!("ffmpeg 转换失败: {}", tail));
     }
 
@@ -938,6 +947,23 @@ mod tests {
     fn test_clean_filename_chinese_filename() {
         // 中文文件名应保留，仅移除非法字符
         assert_eq!(clean_filename("稻/草?人"), "稻草人");
+    }
+
+    #[test]
+    fn test_tail_bytes_keeps_utf8_boundary() {
+        // 中文 stderr 末尾截断：即使 400 落在汉字中间也不能 panic
+        let text = "错误信息".repeat(200);
+        let tail = tail_bytes(&text, 400);
+        assert!(tail.len() <= 400);
+        assert!(!tail.is_empty());
+        assert!(text.ends_with(tail));
+        assert!(!tail.contains('\u{FFFD}'));
+        assert_eq!(tail_bytes("abc", 10), "abc");
+        assert_eq!(tail_bytes("中文", 1), "");
+        assert_eq!(tail_bytes("中文", 2), "");
+        assert_eq!(tail_bytes("中文", 3), "文");
+        assert_eq!(tail_bytes("中文", 5), "文");
+        assert_eq!(tail_bytes("中文", 0), "");
     }
 
     // ===== load_cookie_file =====

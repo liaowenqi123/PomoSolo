@@ -1,11 +1,15 @@
 use serde_json::Value;
-use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder, tray::TrayIconBuilder, menu::{Menu, MenuItem}};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder, tray::TrayIconBuilder, menu::{Menu, MenuItem}};
 
 /// 常量：正常模式与迷你模式窗口尺寸（CSS 像素，与旧版一致）
 const NORMAL_WIDTH: f64 = 520.0;
 const NORMAL_HEIGHT: f64 = 560.0;
 const MINI_WIDTH: f64 = 180.0;
 const MINI_HEIGHT: f64 = 220.0;
+
+/// 进入迷你模式前主窗口是否处于“始终置顶”（退出迷你模式时恢复，避免丢置顶态）。
+static PINNED_BEFORE_MINI: AtomicBool = AtomicBool::new(false);
 
 #[tauri::command]
 pub async fn close_window(app: AppHandle) {
@@ -84,7 +88,8 @@ fn do_exit_mini_mode(app: &AppHandle) {
     *app.state::<crate::state::AppState>().mini_mode_active.lock().unwrap() = false;
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.set_size(LogicalSize::new(NORMAL_WIDTH, NORMAL_HEIGHT));
-        let _ = w.set_always_on_top(false);
+        // 恢复进入迷你模式前的置顶态（迷你模式本身强制置顶）
+        let _ = w.set_always_on_top(PINNED_BEFORE_MINI.load(Ordering::Relaxed));
         let _ = w.set_minimizable(true);
         let _ = w.set_skip_taskbar(false);
         app.remove_tray_by_id("mini-tray");
@@ -99,6 +104,9 @@ fn do_exit_mini_mode(app: &AppHandle) {
         }
         let _ = w.show();
         let _ = w.set_focus();
+        // 同步前端：托盘/点击托盘恢复时，App 必须把 miniModeVisible 置回 false，
+        // 否则主界面仍隐藏，只显示迷你番茄。
+        let _ = app.emit("exit-mini-mode-from-close", ());
     }
 }
 
@@ -114,6 +122,11 @@ pub async fn enter_mini_mode(app: AppHandle) {
     // 设置迷你模式标志（用于拦截窗口关闭事件）
     *app.state::<crate::state::AppState>().mini_mode_active.lock().unwrap() = true;
     if let Some(window) = app.get_webview_window("main") {
+        // 记录进入前的置顶态，退出迷你模式时恢复（否则 PinButton 仍显示激活但实际已取消置顶）
+        PINNED_BEFORE_MINI.store(
+            window.is_always_on_top().unwrap_or(false),
+            Ordering::Relaxed,
+        );
         // 1. 保存普通模式位置
         if let Ok(pos) = window.outer_position() {
             let mut data = match crate::modules::data_manager::read_data(&app) {
@@ -210,7 +223,7 @@ pub async fn exit_mini_mode(app: AppHandle) {
 
         // 3. 恢复窗口属性
         let _ = window.set_size(LogicalSize::new(NORMAL_WIDTH, NORMAL_HEIGHT));
-        let _ = window.set_always_on_top(false);
+        let _ = window.set_always_on_top(PINNED_BEFORE_MINI.load(Ordering::Relaxed));
         let _ = window.set_minimizable(true);
         let _ = window.set_skip_taskbar(false);
 
