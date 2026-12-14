@@ -47,7 +47,25 @@ pub fn read_json_file(path: &Path) -> Result<Value, String> {
     if content.trim().is_empty() {
         return Ok(serde_json::json!({}));
     }
-    serde_json::from_str(&content).map_err(|e| e.to_string())
+    match serde_json::from_str(&content) {
+        Ok(value) => Ok(value),
+        Err(e) => {
+            // 数据文件损坏时先尽力保留原始内容（固定 .corrupt.bak，不覆盖已有备份），
+            // 避免调用方回退默认值后直接写回把用户数据永久覆盖。
+            let backup = corrupt_backup_path(path);
+            if !backup.exists() {
+                let _ = fs::copy(path, &backup);
+            }
+            Err(format!("{}（损坏文件已备份到 {}）", e, backup.display()))
+        }
+    }
+}
+
+/// 损坏 JSON 的备份路径：`<file>.corrupt.bak`（与源文件同目录）
+fn corrupt_backup_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".corrupt.bak");
+    PathBuf::from(os)
 }
 
 /// 写入 JSON 文件
@@ -301,6 +319,32 @@ mod tests {
 
         let result = read_json_file(&path);
         assert!(result.is_err(), "非法 JSON 应返回错误");
+    }
+
+    #[test]
+    fn test_read_json_file_corrupt_backs_up_original_without_overwrite() {
+        let dir = TempDir::new().expect("创建临时目录失败");
+        let path = dir.path().join("data.json");
+        let original = "{ broken: true, 用户数据还在里面 }";
+        std::fs::write(&path, original).expect("写入损坏 JSON 失败");
+
+        let err = read_json_file(&path).expect_err("损坏 JSON 应返回错误");
+        let backup = dir.path().join("data.json.corrupt.bak");
+        assert!(backup.exists(), "应生成损坏文件备份");
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            original,
+            "备份必须保留原始损坏内容"
+        );
+        assert!(
+            err.contains("corrupt.bak"),
+            "错误信息应提示备份位置，实际：{err}"
+        );
+
+        // 再次读取不应覆盖已有备份（保留第一次损坏现场）
+        std::fs::write(&path, "{ another broken }").unwrap();
+        assert!(read_json_file(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
     }
 
     #[test]

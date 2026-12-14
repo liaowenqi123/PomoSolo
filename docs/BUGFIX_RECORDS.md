@@ -40,7 +40,7 @@
 - **菜园子签到跨天**：`canSignInToday` 改依赖响应式 `todayKey`，菜园子窗口跨 00:00 自动恢复可签到；`GardenSignin` 星期标签/今日奖励自动切换；菜园子窗口启动安装 `today` 监听并重载/检查状态。
 
 **验证**：
-- `cargo test --lib`：367 passed / 0 failed / 1 ignored（garden 82 例含 12 个新解锁/并发用例；负向验证：临时绕过锁后 3 个并发用例全部失败，恢复后全绿）；
+- `cargo test --lib`：368 passed / 0 failed / 1 ignored（garden 82 例含 12 个新解锁/并发用例；负向验证：临时绕过锁后 3 个并发用例全部失败，恢复后全绿）；
 - `npm test` 与 `npx vue-tsc --noEmit` 通过。
 
 ---
@@ -64,7 +64,7 @@
 - **设置与自习室**：`showShuffleBtn`/`showVolumeBtn`/`showDeviceBtn` 生效；`StudyRoom` 重开恢复心跳/刷新；榜单/模式小按钮由 20×20 提至 24×24。
 
 **验证**：
-- `cargo test --lib`：367 passed / 0 failed / 1 ignored（audio_player 53、music 9）；
+- `cargo test --lib`：368 passed / 0 failed / 1 ignored（audio_player 53、music 9）；
 - `npm test`：67 文件 1319 例全过（新增 music store / p2p / MusicPlayer / MusicTagModal / StudyRoom 回归）；
 - `npx vue-tsc --noEmit`、`npm run ui:check`、`npm run ui:test` 通过；`ui:drive --recipe desktop-quick` 真实窗口热区审计由 4 条降为 **0 条**（侧边栏/播放器收起把手改为透明 24px+ 热区，视觉细条保持不变）。
 
@@ -82,9 +82,10 @@
 - **UTF-8 panic**：`server_api::truncate` 与 `downloader` 的 ffmpeg stderr 截尾改为字符边界安全，修复中文响应/stderr 触发 `panic=abort` 闪退。
 - **P2P 信令保留字段**：`ws::build_message` 最后写入 `type`/`id`，`p2p_signal` 跳过 `type`/`id`/`to_user_id`，防止 payload 篡改消息类型/目标用户。
 - **资源泄漏/超时**：`ws::request` 发送失败、超时、通道关闭时清掉 `pending` 等待项（此前会永久泄漏）；前台检测 DeepSeek 调用加 10s 超时，避免检测循环被挂死；自习室 `room_id` 拼 URL 前做路径段百分号编码（防 `../`/`?`/`#` 注入）。
+- **数据损坏防覆盖**：`data_manager::read_json_file` 解析失败时把原文件备份为 `<file>.corrupt.bak`（不覆盖已有备份）；`commands/data.rs` 统一改走 `data_manager` 读写，避免 `read_data` 报错后前端回退默认值再写回覆盖原数据。
 
 **验证**：
-- `cargo test --lib`：367 passed / 0 failed / 1 ignored（update 65 例 + 22 个新安全用例）；
+- `cargo test --lib`：368 passed / 0 failed / 1 ignored（update 65 例 + 22 个新安全用例）；
 - 真实开发物离线验证：4.1.0 exe + `.sig` 完整通过（主签名 + global sig + 版本绑定）；4.5.16 真实 GitHub/服务器 latest.json 绑定与 global sig 通过；`deprecated/old-builds/PomoSolo_4.1.1_x64-setup.exe` 与其 `.sig` 本体不匹配（旧 `verify_installer` 同样失败，属归档文件问题，建议后续核查）；
 - 残留风险：验签→spawn 的本地同用户 TOCTOU；HTTP 下载无大小上限、GitHub 源仍走系统代理；旧 tag 在线校验依赖其发布 latest.json（否则需同目录 `.sig`）。
 
@@ -98,7 +99,7 @@
 - 清理 `build/test-.tex` / `build/test-/` 等误留的 LaTeX 测试产物；测试/真机运行后还原被迁移写入的 `music-player/music/tags.json`、`src/pwa/public/music-manifest.json` 等生成文件；
 - 文档同步：`docs/FEATURES.md`、`docs/modules/sidebar-and-modes.md`、`docs/modules/music-player.md`、`docs/SECURITY.md`、`docs/AUTO_UPDATE_DESIGN.md`、`src-tauri/README.md`、`tools/ui/README.md`。
 
-**验证**：`npm test`（67 文件 1319 例）、`cargo test --lib`（367 passed / 1 ignored）、`npx vue-tsc --noEmit`、`npm run ui:check`、`npm run ui:test`（13/13）、`npm run pwa:build`、`npm run ui:drive -- --recipe desktop-quick` 均通过；`docs:check` / `versions:check` 见提交前最终验证。
+**验证**：`npm test`（67 文件 1319 例）、`cargo test --lib`（368 passed / 1 ignored）、`npx vue-tsc --noEmit`、`npm run ui:check`、`npm run ui:test`（13/13）、`npm run pwa:build`、`npm run ui:drive -- --recipe desktop-quick` 均通过；`docs:check` / `versions:check` 提交前最终验证。
 
 ---
 
