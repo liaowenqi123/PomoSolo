@@ -96,10 +96,11 @@
 - 新增 `public/favicon.ico`（从应用图标复制），修复 `index.html` / `garden.html` 引用 `/favicon.ico` 但文件不存在导致的 404，UI 审计不再每张图报 1 个 error；
 - `tools/ui/regression.mjs` 新增菜园子 3 列网格断言（见第 37 条）与收起把手 ≥24px 热区断言，`ui:test` 13 项全过；
 - 收起把手热区：`SidebarCollapse`（8×50 → 透明 24×60）与 `MusicPlayer` 顶部收起条（60×8 → 透明 76×24，向上伸出 15px 不挡内容）保持视觉细条不变；真实窗口热区审计 0 条；
+- `desktop-panels` 真实窗口配方修正：`expect` 改用面板内唯一文案（`📖 使用教程` / `✨ 生成计划` / `🎵 音乐榜单` / `⚙️ 本地`，避免与主界面按钮 title 重名误判“点击前已存在”）；AI/Charts 关闭按钮按 `✕` + 弹窗 className 定位；12 步点击/文案校验全过；
 - 清理 `build/test-.tex` / `build/test-/` 等误留的 LaTeX 测试产物；测试/真机运行后还原被迁移写入的 `music-player/music/tags.json`、`src/pwa/public/music-manifest.json` 等生成文件；
 - 文档同步：`docs/FEATURES.md`、`docs/modules/sidebar-and-modes.md`、`docs/modules/music-player.md`、`docs/SECURITY.md`、`docs/AUTO_UPDATE_DESIGN.md`、`src-tauri/README.md`、`tools/ui/README.md`。
 
-**验证**：`npm test`（67 文件 1319 例）、`cargo test --lib`（368 passed / 1 ignored）、`npx vue-tsc --noEmit`、`npm run ui:check`、`npm run ui:test`（13/13）、`npm run pwa:build`、`npm run ui:drive -- --recipe desktop-quick` 均通过；`docs:check` / `versions:check` 提交前最终验证。
+**验证**：`npm test`（67 文件 1319 例）、`cargo test --lib`（368 passed / 1 ignored）、`npx vue-tsc --noEmit`、`npm run ui:check`、`npm run ui:test`（13/13）、`npm run pwa:build`、`npm run ui:drive -- --recipe desktop-quick` 与 `desktop-panels`（12/12）均通过；`docs:check` / `versions:check` 提交前最终验证。
 
 ---
 

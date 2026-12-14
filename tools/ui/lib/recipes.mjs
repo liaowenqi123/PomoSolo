@@ -186,13 +186,21 @@ export const DRIVE_RECIPES = {
       { name: "02-close-settings", click: UIA_CLOSE, expectGone: ["外观模式", "恢复默认"] },
       { name: "03-stats", clicks: [UIA_EXPAND, byTitle("数据统计")], expect: ["今日番茄", "今日专注（分钟）", "累计专注（分钟）"] },
       { name: "04-close-stats", click: UIA_CLOSE, expectGone: ["今日番茄"] },
-      { name: "05-tutorial", clicks: [UIA_EXPAND, byTitle("教程")], expect: ["教程"] },
+      // 用面板内独有文案断言（"教程" 本身已在主界面按钮 title 里，会误判为“点击前就存在”）
+      { name: "05-tutorial", clicks: [UIA_EXPAND, byTitle("教程")], expect: ["📖 使用教程"] },
       { name: "06-close-tutorial", click: UIA_CLOSE, optional: true },
-      { name: "07-ai", clicks: [UIA_EXPAND, byTitle("AI规划助手")], expect: ["AI"] },
-      { name: "08-close-ai", click: UIA_CLOSE, optional: true },
-      { name: "09-charts", clicks: [UIA_EXPAND, byTitle("图表")], expect: ["榜单"] },
-      { name: "10-close-charts", click: UIA_CLOSE, optional: true },
-      { name: "11-auth", clicks: [UIA_EXPAND, byTitle("云端登录")], expect: ["登录"] },
+      { name: "07-ai", clicks: [UIA_EXPAND, byTitle("AI规划助手")], expect: ["✨ 生成计划"] },
+      {
+        name: "08-close-ai",
+        // AI 弹窗自己的关闭按钮是 ✕（不是窗口的 ×），必须用 className 区分
+        click: { name: "✕", controlType: "Button", classNameContains: "ai-modal__close" },
+      },
+      { name: "09-charts", clicks: [UIA_EXPAND, byTitle("图表")], expect: ["🎵 音乐榜单"] },
+      {
+        name: "10-close-charts",
+        click: { name: "✕", controlType: "Button", classNameContains: "charts-modal__close" },
+      },
+      { name: "11-auth", clicks: [UIA_EXPAND, byTitle("云端登录")], expect: ["⚙️ 本地"] },
     ],
   },
 
