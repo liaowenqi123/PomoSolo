@@ -292,6 +292,15 @@ function connKey(peerId: string, tag?: string): string {
 /** 接收端挂起表：connKey → 等待对端 offer 的选项 */
 const pendingReceivers = new Map<string, P2PStartOptions>();
 /**
+ * p2pReceive 句柄 ↔ 建立后的实时连接控制器。
+ * offer 到达时 handlePeerSignal 通过它把 live controller 回填给句柄，
+ * 这样调用方在连接已建立后调用 handle.close() 才能真正关闭连接/定时器并静默回调。
+ */
+const receiverLiveBindings = new WeakMap<
+  P2PStartOptions,
+  (controller: PeerConnectionController) => void
+>();
+/**
  * 接收端挂起超时：peerId → 等待 offer 的时钟。
  *
  * answerer 的建连超时在 establishConnection 内部，而 establishConnection 要等对端
@@ -344,24 +353,79 @@ function createPeerConnection(opts: P2PStartOptions, callbacks: P2PTransferCallb
  */
 export function p2pReceive(opts: P2PStartOptions): P2PHandle {
   const key = connKey(opts.peerId, opts.tag);
+  // 同一 key 重复注册：先清掉旧挂起项的等待定时器（否则旧定时器到期会误删新挂起项）
+  const prevTimer = pendingReceiverTimers.get(key);
+  if (prevTimer !== undefined) {
+    window.clearTimeout(prevTimer);
+    pendingReceiverTimers.delete(key);
+  }
   const prev = pendingReceivers.get(key);
   if (prev) pendingReceivers.delete(key);
-  pendingReceivers.set(key, opts);
+
+  let closed = false;
+  let live: PeerConnectionController | null = null;
+  const rawCallbacks = opts.callbacks ?? {};
+  /** 关闭后所有对外回调静默（关闭是调用方主动行为，不应再触发 onChunk/onComplete/onError/onOpen） */
+  const guarded = <A extends unknown[]>(fn?: (...args: A) => void) =>
+    (...args: A): void => {
+      if (!closed) fn?.(...args);
+    };
+  const guardedOpts: P2PStartOptions = {
+    ...opts,
+    onChunk: opts.onChunk
+      ? async (...args) => {
+          if (!closed) await opts.onChunk!(...args);
+        }
+      : undefined,
+    callbacks: {
+      ...rawCallbacks,
+      onProgress: rawCallbacks.onProgress ? guarded(rawCallbacks.onProgress) : undefined,
+      onComplete: rawCallbacks.onComplete ? guarded(rawCallbacks.onComplete) : undefined,
+      onError: rawCallbacks.onError ? guarded(rawCallbacks.onError) : undefined,
+      onOpen: rawCallbacks.onOpen ? guarded(rawCallbacks.onOpen) : undefined,
+      onDirection: rawCallbacks.onDirection ? guarded(rawCallbacks.onDirection) : undefined,
+      onDuplexComplete: rawCallbacks.onDuplexComplete
+        ? guarded(rawCallbacks.onDuplexComplete)
+        : undefined,
+    },
+  };
+  receiverLiveBindings.set(guardedOpts, (controller) => {
+    if (closed) {
+      // close() 早于 offer 处理完成：建立后立即关掉，不留下泄漏连接
+      controller.close();
+      return;
+    }
+    live = controller;
+  });
+  pendingReceivers.set(key, guardedOpts);
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const timer = window.setTimeout(() => {
     // 若 offer 已到达并进入 establishConnection，此处已被清理，不会误触发
-    if (pendingReceivers.delete(key)) {
+    if (pendingReceivers.get(key) === guardedOpts) {
+      pendingReceivers.delete(key);
       pendingReceiverTimers.delete(key);
-      opts.callbacks?.onError?.(`等待对端发起连接超时（${opts.peerId}${opts.tag ? `:${opts.tag}` : ""}）`);
+      if (!closed) {
+        rawCallbacks.onError?.(
+          `等待对端发起连接超时（${opts.peerId}${opts.tag ? `:${opts.tag}` : ""}）`,
+        );
+      }
     }
   }, timeoutMs);
   pendingReceiverTimers.set(key, timer);
   return {
     close: () => {
-      const t = pendingReceiverTimers.get(key);
-      if (t !== undefined) window.clearTimeout(t);
-      pendingReceiverTimers.delete(key);
-      pendingReceivers.delete(key);
+      if (closed) return;
+      closed = true;
+      // 只清理仍属于本次挂起的条目，避免误删之后注册的新接收
+      if (pendingReceivers.get(key) === guardedOpts) pendingReceivers.delete(key);
+      if (pendingReceiverTimers.get(key) === timer) {
+        window.clearTimeout(timer);
+        pendingReceiverTimers.delete(key);
+      }
+      const controller = live;
+      live = null;
+      // offer 已到达并建连：真正关闭底层连接（清定时器/pc.close/从 liveConnections 摘除）
+      controller?.close();
     },
   };
 }
@@ -1117,6 +1181,8 @@ export function handlePeerSignal(evt: Record<string, unknown>): void {
       try {
         const controller = establishConnection(opts, opts.callbacks ?? {}, sdp);
         liveConnections.set(key, controller);
+        // 把实时控制器回填给 p2pReceive 句柄：之后调用 handle.close() 才能真正关闭连接
+        receiverLiveBindings.get(opts)?.(controller);
         // 注入早于 offer 到达的候选（trickle ICE 竞态修复：否则关键 srflx 候选丢失）
         const buffered = earlyCandidates.get(key);
         if (buffered && buffered.length) {

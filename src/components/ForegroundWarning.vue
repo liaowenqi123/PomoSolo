@@ -170,6 +170,7 @@ watch(
     title="⚠️ 检测到娱乐窗口"
     :close-on-background="false"
     :show-close="false"
+    :close-on-escape="false"
     width="380px"
     @update:visible="(v) => emit('update:visible', v)"
   >

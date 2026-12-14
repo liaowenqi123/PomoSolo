@@ -30,6 +30,8 @@ interface Props {
   closeOnBackground?: boolean;
   /** 是否显示关闭按钮（默认 true） */
   showClose?: boolean;
+  /** 是否允许按 Esc 关闭（默认 true；强制确认类弹窗应设 false） */
+  closeOnEscape?: boolean;
   /** 自定义宽度（CSS 值，例如 '420px'） */
   width?: string;
 }
@@ -38,6 +40,7 @@ const props = withDefaults(defineProps<Props>(), {
   title: "",
   closeOnBackground: true,
   showClose: true,
+  closeOnEscape: true,
   width: "",
 });
 
@@ -60,7 +63,7 @@ function onBackgroundClick(e: MouseEvent): void {
 }
 
 function onKeydown(e: KeyboardEvent): void {
-  if (e.key === "Escape" && props.visible) {
+  if (e.key === "Escape" && props.visible && props.closeOnEscape) {
     close();
   }
 }

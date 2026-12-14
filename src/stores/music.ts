@@ -87,6 +87,7 @@ import {
 } from "@/p2p";
 import {
   buildDirTree,
+  collectDirPaths,
   isInDir,
   renameDirPath,
   songDisplayName,
@@ -199,8 +200,20 @@ export const useMusicStore = defineStore("music", () => {
    * 就必须正常播放（见 finalizeTransfer 里的 someoneWaiting 判定）。
    */
   const prefetchingSongId = ref<string | null>(null);
+  /**
+   * 传输会话代次：每次开始/中断/复位传输都 +1。
+   * P2P / reverse / 请求等异步回调都捕获自己所属的代次，代次不符一律丢弃——
+   * 防止 DJ 切歌后旧会话的 onChunk/onComplete/onError 继续改新传输状态、finalize
+   * 或抢播旧歌（v4.12 审计问题：旧回调污染新传输）。
+   */
+  let transferSession = 0;
+  function bumpTransferSession(): void {
+    transferSession += 1;
+  }
   /** 传歌状态重置为 idle（各中断/完成路径统一复位，含 channel 清空） */
-  function resetSongTransfer(): void {    songTransfer.value = {
+  function resetSongTransfer(): void {
+    bumpTransferSession();
+    songTransfer.value = {
       state: "idle",
       songName: "",
       received: 0,
@@ -234,6 +247,17 @@ export const useMusicStore = defineStore("music", () => {
   let lastChunkAt = 0;
   /** 听众侧：当前挂起的 WebRTC P2P 接收（Phase 1，DJ 直连传歌；失败/切路径时关闭） */
   let activeP2PReceive: P2PHandle | null = null;
+  /** 下载完成后的 3s 本地兜底定时器（播放失败/服务器不回状态时起播）；切歌/中断时必须取消 */
+  let finalizeFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 3s 兜底定时器对应的歌曲（用于判断是否需要取消） */
+  let finalizeFallbackSong: string | null = null;
+  /**
+   * 最近一次同步广播指向的 DJ 目标歌（null = 尚未收到/已退出同步；"" = DJ 无当前歌）。
+   * finalizeTransfer 在 await 合并/刷新歌单后用它校验：DJ 已切到别的歌时不得再起播旧歌。
+   */
+  let lastDjTargetSongId: string | null = null;
+  /** DJ 侧：reverse 反向服务挂起的连接（key = `${songId}|${requesterId}`），切歌/退出同步时统一关闭 */
+  const reverseServeHandles = new Map<string, P2PHandle[]>();
   /** 听众侧：P2P 直连不稳定重试上限（v4.7.5：P2P 曾成功建连但传输中断时多给几次机会，而非立即回退服务器中转） */
   const P2P_RETRY_LIMIT = 3;
   /** 听众侧：本次传输会话已 P2P 重试次数 */
@@ -379,6 +403,10 @@ export const useMusicStore = defineStore("music", () => {
         );
         const songId = t.songName;
         const fromChunk = t.received; // 已成功保存的分片数 = 续传起点
+        // 旧会话（含挂起中的 P2P 接收）立即作废：续传只走服务器中转，旧 P2P 回调不得再改状态
+        closeActiveP2PReceive();
+        clearFinalizeFallback();
+        bumpTransferSession();
         lastChunkAt = 0;
         songTransfer.value = {
           state: "requesting",
@@ -412,6 +440,8 @@ export const useMusicStore = defineStore("music", () => {
           stillWanted ? "" : "（后台预取，静默）");
         // 预取失败也要清标记，否则那首歌在本次会话里再也不会被预取
         if (prefetchingSongId.value === songId) prefetchingSongId.value = null;
+        closeActiveP2PReceive();
+        clearFinalizeFallback();
         resetSongTransfer();
         lastChunkAt = 0;
         transferRetry = 0;
@@ -462,13 +492,17 @@ export const useMusicStore = defineStore("music", () => {
    * 目录树（实时由记录派生，不落盘）。
    * - 歌曲：key=歌名 → 同一目录下多首歌都计数（修"内置只显示 1 首"）
    * - 空目录：path 作为 key，只贡献节点、不贡献计数
+   * - 已由歌曲路径派生出的目录（含祖先）不再叠加空目录条目：`_dirs` 里若有同名残留
+   *   （旧版本新建同名目录 / 外部写入），否则同一 path 会被重复计数（"N 首"变 N+1）。
    */
-  const dirTree = computed<DirNode[]>(() =>
-    buildDirTree([
-      ...playlist.value.map((n) => ({ path: songMeta.value[n]?.path ?? "", key: n })),
-      ...emptyDirs.value.map((p) => ({ path: p, key: `__empty__:${p}` })),
-    ]),
-  );
+  const dirTree = computed<DirNode[]>(() => {
+    const songEntries = playlist.value.map((n) => ({ path: songMeta.value[n]?.path ?? "", key: n }));
+    const derivedDirs = new Set(collectDirPaths(buildDirTree(songEntries)));
+    const emptyEntries = emptyDirs.value
+      .filter((p) => !derivedDirs.has(p))
+      .map((p) => ({ path: p, key: `__empty__:${p}` }));
+    return buildDirTree([...songEntries, ...emptyEntries]);
+  });
 
   /** 全部标签及计数 */
   const allTags = computed<{ name: string; count: number }[]>(() => {
@@ -564,6 +598,15 @@ export const useMusicStore = defineStore("music", () => {
     } finally {
       nextHintRefreshing = false;
     }
+  }
+  /**
+   * 作废缓存的"下一首"提示。
+   * 下一首不只取决于当前歌名，还取决于播放模式（随机预摇 / 顺序 / 单曲循环）和播放集合；
+   * 模式切换、集合增删、歌单中下一首被删除后，旧提示必须失效，否则广播会带错 next_song_id，
+   * 听众据此预取错歌（真正切歌时仍要现场下载）。
+   */
+  function invalidateNextSongHint(): void {
+    nextSongHint.value = { forTrack: "", songId: null };
   }
 
   /**
@@ -672,6 +715,8 @@ export const useMusicStore = defineStore("music", () => {
     try {
       await musicSeek(seconds);
       if (syncEnabled.value && isDj.value) {
+        // seek fallback 可能重建 sink 并重摇随机下一首 → 旧 nextSongHint 可能失效
+        invalidateNextSongHint();
         window.setTimeout(() => void broadcastSyncState(), 250);
       }
     } catch (e) {
@@ -718,6 +763,8 @@ export const useMusicStore = defineStore("music", () => {
       playMode.value === "shuffle" ? "order" : playMode.value === "order" ? "loop" : "shuffle";
     try {
       await musicSetPlayMode(nextMode);
+      // 播放模式变化会改变"下一首"（随机重摇/顺序/单曲循环）→ 作废旧提示
+      invalidateNextSongHint();
     } catch (e) {
       console.error("[MusicStore] cyclePlayMode error:", e);
     }
@@ -790,6 +837,42 @@ export const useMusicStore = defineStore("music", () => {
 
   // ===== P2P 传歌（听众侧下载 / DJ 侧上传，服务器中转分片） =====
 
+  /** 关闭当前挂起的 P2P 接收/反向连接句柄（不改传输状态与代次，由调用方决定） */
+  function closeActiveP2PReceive(): void {
+    const handle = activeP2PReceive;
+    activeP2PReceive = null;
+    handle?.close();
+  }
+
+  /** 取消下载完成后的 3s 本地兜底定时器（切歌/中断/新一轮 finalize 时调用） */
+  function clearFinalizeFallback(): void {
+    if (finalizeFallbackTimer !== null) {
+      clearTimeout(finalizeFallbackTimer);
+      finalizeFallbackTimer = null;
+    }
+    finalizeFallbackSong = null;
+  }
+
+  /** 切到别的歌时取消"属于其它歌"的兜底定时器；同一首歌的兜底保持有效 */
+  function clearFinalizeFallbackForOtherSong(songId: string): void {
+    if (finalizeFallbackSong && finalizeFallbackSong !== songId) clearFinalizeFallback();
+  }
+
+  /** 异步回调是否仍属于当前有效传输（同歌 + 同一会话代次 + 非 idle） */
+  function isCurrentTransfer(songId: string, session: number): boolean {
+    return (
+      session === transferSession &&
+      songTransfer.value.songName === songId &&
+      songTransfer.value.state !== "idle"
+    );
+  }
+
+  /** 关闭 DJ 侧所有 reverse 反向服务连接（DJ 切歌/退出同步/无音乐时） */
+  function closeReverseServes(): void {
+    for (const handles of reverseServeHandles.values()) handles.forEach((h) => h.close());
+    reverseServeHandles.clear();
+  }
+
   /** 中断当前 P2P 传输并复位全部传输状态（DJ 切歌/主动取消时调用） */
   function abortCurrentTransfer(): void {
     /*
@@ -802,8 +885,8 @@ export const useMusicStore = defineStore("music", () => {
     if (prefetchingSongId.value && prefetchingSongId.value === songTransfer.value.songName) {
       prefetchingSongId.value = null;
     }
-    activeP2PReceive?.close();
-    activeP2PReceive = null;
+    closeActiveP2PReceive();
+    clearFinalizeFallback();
     resetSongTransfer();
     lastChunkAt = 0;
     transferRetry = 0;
@@ -825,7 +908,9 @@ export const useMusicStore = defineStore("music", () => {
    * 直连（上限 P2P_RETRY_LIMIT 次），而非立即回退服务器中转；已被服务器中转接管
    * （channel==="server"）或从未成功建连则放弃重试直接回退。
    */
-  function setupP2PReceive(songId: string): void {
+  function setupP2PReceive(songId: string, session: number = transferSession): void {
+    /** 旧会话（DJ 已切歌 / 已被新传输取代 / 已回退服务器）的回调一律静默丢弃 */
+    const current = (): boolean => isCurrentTransfer(songId, session);
     activeP2PReceive?.close();
     activeP2PReceive = p2pReceive({
       peerId: djUserId.value as string,
@@ -835,8 +920,11 @@ export const useMusicStore = defineStore("music", () => {
       // 走重试/反向/服务器；15s 足够区分"慢速但有进展"与"链路已死"
       progressTimeoutMs: 15_000,
       onChunk: async (chunk, index, totalChunks) => {
+        // 旧会话分片：抛错让 p2p 层关闭这条已过期的连接，不碰当前传输状态
+        if (!current()) throw new Error("stale_transfer");
         const res = await musicReceiveSongChunkBin(songId, index, totalChunks, Array.from(chunk));
         if (!res.success) throw new Error(res.error ?? "分片落盘失败");
+        if (!current()) throw new Error("stale_transfer");
         songTransfer.value.state = "downloading";
         songTransfer.value.total = totalChunks;
         // 钳制到 total：防止跨会话 received 累积越界（百分比 >100%）
@@ -846,16 +934,19 @@ export const useMusicStore = defineStore("music", () => {
       callbacks: {
         // v4.6.0：WebRTC 建连成功 → 标记"P2P 直连中"，前端可明确观察到通道
         onOpen: () => {
+          if (!current()) return;
           p2pHadConnected = true;
           songTransfer.value.channel = "p2p";
         },
         onComplete: () => {
+          if (!current()) return;
           // 直连收齐 → 关闭挂起 + 直接合并（不经服务器 transfer_done）
           const total = songTransfer.value.total;
           activeP2PReceive = null;
           void finalizeTransfer(songId, total).catch(() => {});
         },
         onError: (err) => {
+          if (!current()) return;
           activeP2PReceive = null;
           // v4.7.5：P2P 曾成功建连但传输中断（不稳定）→ 重新请求 DJ 直连再试，
           // 上限内不立即回退服务器中转；已被服务器中转接管（channel==="server"）则放弃重试。
@@ -868,10 +959,14 @@ export const useMusicStore = defineStore("music", () => {
             void musicSyncRequestSong(songId, 0, true)
               .then(() => {
                 // 重试挂起期间服务器中转已接管则不再挂 P2P，避免双通道竞态
-                if (songTransfer.value.channel !== "server") setupP2PReceive(songId);
+                if (current() && songTransfer.value.channel !== "server") setupP2PReceive(songId, session);
               })
               .catch(() => {
-                songTransfer.value.channel = "server";
+                if (current()) {
+                  songTransfer.value.channel = "server";
+                  // 重试请求失败：放弃旧会话，迟到回调一律忽略
+                  bumpTransferSession();
+                }
               });
             return;
           }
@@ -880,7 +975,7 @@ export const useMusicStore = defineStore("music", () => {
           if (!p2pHadConnected && !p2pReverseTried && songTransfer.value.channel !== "server") {
             p2pReverseTried = true;
             console.warn("[MusicStore] P2P 正常方向建连失败，尝试 reverse 反向打洞:", err);
-            void tryReverseReceive(songId);
+            void tryReverseReceive(songId, 2, session);
             return;
           }
           // 从未成功建连 / 重试耗尽 / 已回退 → 服务器中转（现有请求已在途，music:song_chunk 会继续）
@@ -888,6 +983,8 @@ export const useMusicStore = defineStore("music", () => {
           songTransfer.value.received = 0;
           songTransfer.value.total = 0;
           songTransfer.value.channel = "server";
+          // 放弃 P2P：代次 +1，此后这条旧连接/旧会话的迟到回调一律失效
+          bumpTransferSession();
           console.warn("[MusicStore] P2P 直连失败，回退服务器中转:", err);
         },
       },
@@ -903,9 +1000,17 @@ export const useMusicStore = defineStore("music", () => {
    * 在各自连接上发数据——每条连接独立 SCTP 流控窗口，绕开"单连接窗口限制"导致的
    * 反向慢速。任一条失败 → 关闭全部并回退单连接 reverse（旧持有端/单段场景兼容）。
    */
-  async function tryReverseReceive(songId: string, parallel = 2): Promise<void> {
+  async function tryReverseReceive(
+    songId: string,
+    parallel = 2,
+    session: number = transferSession,
+  ): Promise<void> {
+    /** 旧会话（DJ 切歌 / 已被新传输取代 / 已回退服务器）的回调一律静默丢弃 */
+    const current = (): boolean => isCurrentTransfer(songId, session);
+    if (!current()) return;
     if (!djUserId.value) {
       songTransfer.value.channel = "server";
+      bumpTransferSession();
       return;
     }
     const K = Math.min(Math.max(parallel, 1), 4);
@@ -915,23 +1020,31 @@ export const useMusicStore = defineStore("music", () => {
       await musicSyncReverseRequest(djUserId.value, songId, undefined, K);
     } catch (e) {
       console.warn("[MusicStore] reverse 请求失败，回退服务器中转:", e);
-      songTransfer.value.channel = "server";
+      if (current()) {
+        songTransfer.value.channel = "server";
+        bumpTransferSession();
+      }
       return;
     }
-    // 等待通知期间服务器中转已接管则不再发起
-    if (songTransfer.value.channel === "server") return;
-    activeP2PReceive?.close();
+    // 等待通知期间：传输被中断 / DJ 切歌 / 服务器中转已接管 → 不再发起
+    if (!current() || songTransfer.value.channel === "server") return;
     const handles: P2PHandle[] = [];
     let doneCount = 0;
     let failedCount = 0;
     let settled = false;
     // 全局 totalChunks 未知（各段 meta 只带段数）→ 收片时取各段全局上界（base+段数）的最大值
     let globalTotal = 0;
+    // 组合句柄：切歌/中断时一次关掉所有并行连接（原实现只存 handles[0]，p1.. 句柄关不掉）
+    const composite: P2PHandle = { close: () => handles.forEach((h) => h.close()) };
+    activeP2PReceive?.close();
+    activeP2PReceive = composite;
     const finish = (ok: boolean) => {
       if (settled) return;
       settled = true;
-      handles.forEach((h) => h.close());
-      activeP2PReceive = null;
+      composite.close();
+      if (activeP2PReceive === composite) activeP2PReceive = null;
+      // 会话已过期：只清理连接，不 finalize、不重试、不改状态（避免旧歌抢播/污染新传输）
+      if (!current()) return;
       if (ok) {
         void finalizeTransfer(songId, globalTotal).catch(() => {});
       } else if (K > 1) {
@@ -939,12 +1052,14 @@ export const useMusicStore = defineStore("music", () => {
         console.warn("[MusicStore] reverse 并行传输失败，回退单连接 reverse");
         songTransfer.value.received = 0;
         songTransfer.value.total = 0;
-        void tryReverseReceive(songId, 1);
+        void tryReverseReceive(songId, 1, session);
       } else {
         console.warn("[MusicStore] reverse P2P 失败，回退服务器中转:", "并行或单连接均失败");
         songTransfer.value.received = 0;
         songTransfer.value.total = 0;
         songTransfer.value.channel = "server";
+        // 放弃 P2P：代次 +1，此后旧会话的迟到回调一律失效
+        bumpTransferSession();
       }
     };
     // 已收齐全部全局分片（received 已覆盖 globalTotal）→ 立即完成。
@@ -952,9 +1067,14 @@ export const useMusicStore = defineStore("music", () => {
     // 并行任一条连接超时/失败不得把已完成的数据拖垮——数据收齐即为完成，
     // 死连接的迟到 onError/onComplete 被 settled 守卫忽略。
     const tryComplete = () => {
+      if (!current() || settled) return;
       if (globalTotal > 0 && songTransfer.value.received >= globalTotal) finish(true);
     };
     for (let k = 0; k < K; k++) {
+      if (!current()) {
+        finish(false);
+        return;
+      }
       const tag = K > 1 ? `p${k}` : undefined;
       const handle = p2pSend({
         peerId: djUserId.value,
@@ -966,6 +1086,7 @@ export const useMusicStore = defineStore("music", () => {
         // 避免 3s 看门狗把"能通的慢速反向"误判卡死、掐断转服务器中转
         progressTimeoutMs: 15_000,
         onChunk: async (chunk, index, totalChunks, baseChunk, globalChunks) => {
+          if (!current()) throw new Error("stale_transfer");
           // 并行：帧 index 为段内局部序号 → 全局 index = base + index（part 文件按全局 index 写）
           const globalIndex = (baseChunk ?? 0) + index;
           // Rust 校验 total_chunks（chunk_index < total_chunks）→ 传全局上界，全局 index 必过
@@ -979,6 +1100,7 @@ export const useMusicStore = defineStore("music", () => {
           }
           const res = await musicReceiveSongChunkBin(songId, globalIndex, totalForVerify, Array.from(chunk));
           if (!res.success) throw new Error(res.error ?? "分片落盘失败");
+          if (!current()) throw new Error("stale_transfer");
           songTransfer.value.state = "downloading";
           songTransfer.value.total = Math.max(songTransfer.value.total, globalTotal);
           // received 钳制到全局上界：跨会话/跨通道切换时防止累计越界（百分比 >100% 的根因之一）
@@ -989,10 +1111,15 @@ export const useMusicStore = defineStore("music", () => {
         },
         callbacks: {
           onOpen: () => {
+            if (!current()) return;
             p2pHadConnected = true;
             songTransfer.value.channel = "p2p";
           },
           onComplete: () => {
+            if (!current()) {
+              finish(false);
+              return;
+            }
             doneCount += 1;
             tryComplete();
             // 全部连接都已结束（完成+失败）但分片未收齐 → 部分段缺失，回退
@@ -1002,6 +1129,10 @@ export const useMusicStore = defineStore("music", () => {
           },
           onError: (err) => {
             console.warn("[MusicStore] reverse 连接失败:", err);
+            if (!current()) {
+              finish(false);
+              return;
+            }
             failedCount += 1;
             tryComplete();
             // 单条失败不立即放弃（其余连接可能仍在推进）；全部失败或已无可推进连接时才回退
@@ -1013,7 +1144,6 @@ export const useMusicStore = defineStore("music", () => {
       });
       handles.push(handle);
     }
-    activeP2PReceive = handles[0] ?? null;
   }
 
   /**
@@ -1026,6 +1156,7 @@ export const useMusicStore = defineStore("music", () => {
    */
   async function setupReverseServe(songId: string, requesterId: string, parallel = 1): Promise<void> {
     if (songId !== trackName.value) return; // 已切歌则不再响应
+    const serveKey = `${songId}|${requesterId}`;
     try {
       const first = await musicReadSongChunkBin(songId, 0);
       if (!first.success || !first.total_chunks || !first.chunk_size) return;
@@ -1035,6 +1166,12 @@ export const useMusicStore = defineStore("music", () => {
       const K = Math.min(Math.max(parallel, 1), 4);
       const segChunks = K > 1 ? Math.ceil(totalChunks / K) : totalChunks;
       const handles: P2PHandle[] = [];
+      // 同一请求者重复请求同一首歌：先关掉旧挂起（p2pReceive 同 peer/tag 会互相覆盖）
+      const prev = reverseServeHandles.get(serveKey);
+      if (prev) {
+        prev.forEach((h) => h.close());
+        reverseServeHandles.delete(serveKey);
+      }
       let doneCount = 0;
       let actualK = 0;
       // 全部段发出后才通知服务器传输完成（防提前清理 wait_all 状态）
@@ -1075,8 +1212,12 @@ export const useMusicStore = defineStore("music", () => {
         handles.push(handle);
         actualK += 1;
       }
+      reverseServeHandles.set(serveKey, handles);
       // 兜底：offer 一直不来则关闭挂起（防残留）
-      window.setTimeout(() => handles.forEach((h) => h.close()), 15_000);
+      window.setTimeout(() => {
+        handles.forEach((h) => h.close());
+        if (reverseServeHandles.get(serveKey) === handles) reverseServeHandles.delete(serveKey);
+      }, 15_000);
     } catch (e) {
       console.warn("[MusicStore] reverse 服务初始化失败:", e);
     }
@@ -1129,15 +1270,26 @@ export const useMusicStore = defineStore("music", () => {
     localHasSongs.delete(songId);
     const t = songTransfer.value;
     if (t.state !== "idle") {
-      if (t.songName === songId) return; // 同一首歌已在传输
-      // 目标歌已变：中断旧传输（残留分片由 Rust finalize 清理，同名覆盖），启动新的
-      console.warn("[MusicStore] DJ 已切歌，中断旧传输:", t.songName, "→", songId);
-      abortCurrentTransfer();
+      if (t.songName === songId && t.state !== "failed") return; // 同一首歌已在传输
+      if (t.songName === songId) {
+        // 上次本地请求失败（state=failed）：允许同歌重试；清旧句柄/状态，但保留预取标记
+        closeActiveP2PReceive();
+        clearFinalizeFallback();
+        resetSongTransfer();
+        lastChunkAt = 0;
+        transferRetry = 0;
+      } else {
+        // 目标歌已变：中断旧传输（残留分片由 Rust finalize 清理，同名覆盖），启动新的
+        console.warn("[MusicStore] DJ 已切歌，中断旧传输:", t.songName, "→", songId);
+        abortCurrentTransfer();
+      }
     }
     transferRetry = 0;
     p2pRetryCount = 0;
     p2pHadConnected = false;
     p2pReverseTried = false;
+    bumpTransferSession();
+    const session = transferSession;
     songTransfer.value = {
       state: "requesting",
       songName: songId,
@@ -1158,31 +1310,43 @@ export const useMusicStore = defineStore("music", () => {
       canP2P = await waitForDjIdentity();
       // 等待期间歌已切换 / 传输被中断（abortCurrentTransfer / resetSongTransfer）→ 本次请求作废
       const cur = songTransfer.value;
-      if (cur.state === "idle" || cur.songName !== songId) return;
+      if (session !== transferSession || cur.state === "idle" || cur.songName !== songId) return;
       // 看门狗以 startedAt 判定"请求发出后卡住多久"：等待消耗的时间不应计入
       cur.startedAt = Date.now();
     }
     if (canP2P) {
-      setupP2PReceive(songId);
+      setupP2PReceive(songId, session);
     }
     try {
       await musicSyncRequestSong(songId, fromChunk, canP2P);
       // 等待服务器分配持有者：DJ 走 P2P 直传（DataChannel 分片）或服务器中转（music:song_chunk）
     } catch (e) {
       console.warn("[MusicStore] 请求传歌失败:", e);
+      // 请求在途期间已被中断/替换（DJ 切歌、新传输开始）：旧请求失败不得覆盖新传输状态
+      if (!isCurrentTransfer(songId, session)) return;
+      // 预取失败清标记，允许之后的广播再次预取
+      if (prefetchingSongId.value === songId) prefetchingSongId.value = null;
+      closeActiveP2PReceive();
+      clearFinalizeFallback();
+      resetSongTransfer();
+      lastChunkAt = 0;
+      transferRetry = 0;
       songTransfer.value = { state: "failed", songName: songId, received: 0, total: 0, startedAt: 0, retryCount: 0, channel: null };
     }
   }
 
   /** 听众侧：保存服务器转发来的歌曲分片（单片失败自动重试一次，避免永久卡进度） */
   async function handleSongChunk(evt: Record<string, unknown>) {
-    // 收到服务器中转分片 → DJ 走的是服务器路径（或 P2P 失败已回退）→ 关闭挂起的 P2P 接收
+    const songId = typeof evt.song_id === "string" ? evt.song_id : "";
+    // 先校验目标歌：旧歌迟到分片绝不能关掉当前新传输的 P2P 接收
+    if (!songId || songId !== songTransfer.value.songName) return;
+    // 当前歌收到服务器中转分片 → DJ 走的是服务器路径（或 P2P 失败已回退）→ 关闭挂起的 P2P 接收
     if (activeP2PReceive) {
       activeP2PReceive.close();
       activeP2PReceive = null;
+      // 通道切换：旧 P2P 会话作废，迟到回调不得再改状态
+      bumpTransferSession();
     }
-    const songId = typeof evt.song_id === "string" ? evt.song_id : "";
-    if (!songId || songId !== songTransfer.value.songName) return;
     // v4.6.0：收到服务器分片 → 明确标记"服务器中转"通道（前端可观察）
     songTransfer.value.channel = "server";
     const chunkIndex = Number(evt.chunk_index ?? 0);
@@ -1230,6 +1394,8 @@ export const useMusicStore = defineStore("music", () => {
       (pendingSyncRaw != null && pendingSyncRaw.songId === songId);
     if (wasPrefetchTarget) prefetchingSongId.value = null;
 
+    // 旧的兜底定时器属于上一轮 finalize，先取消
+    clearFinalizeFallback();
     resetSongTransfer();
     lastChunkAt = 0;
     transferRetry = 0;
@@ -1252,6 +1418,15 @@ export const useMusicStore = defineStore("music", () => {
          * 走的是"本地已有"的快速路径，不需要再传一遍。
          */
         if (wasPrefetchTarget && !someoneWaiting) {
+          return;
+        }
+        /*
+         * 合并/刷歌单期间 DJ 已切到别的歌（或退出同步）→ 只落盘并刷新歌单，
+         * 绝不再起播这首旧歌（否则下载耗时长的用户会被旧歌抢回，覆盖 DJ 当前歌）。
+         * 注意放在纯预取分支之后：后台预取完成时 DJ 目标本来就还是当前歌，不应误报/误判。
+         */
+        if (lastDjTargetSongId !== null && lastDjTargetSongId !== songId) {
+          console.info("[MusicStore] 合并完成但 DJ 已切歌，放弃起播旧歌:", songId, "→", lastDjTargetSongId);
           return;
         }
         if (transferMode.value === "wait_all") {
@@ -1277,6 +1452,7 @@ export const useMusicStore = defineStore("music", () => {
           djPlaying = raw.playing;
         }
         runDjOp(-1, async () => {
+          if (lastDjTargetSongId !== null && lastDjTargetSongId !== songId) return;
           if (songId !== trackName.value) {
             // 直接从 DJ 当前进度起播（>0 时 Rust 侧 skip_duration 跳过前 N 秒）
             await playSong(songId, targetSec);
@@ -1290,9 +1466,16 @@ export const useMusicStore = defineStore("music", () => {
         // （带 2s 容忍度，位置相近则不跳，无感）
         void musicSyncRequestState().catch(() => {});
         // 兜底：本地起播失败 / 服务器长时间不回 state（旧版不支持）→ 本地直接播放 + 校准
-        window.setTimeout(() => {
+        // 注意：DJ 在 3s 内切到别的歌时这个定时器必须失效（原实现只判 trackName===songId，
+        // 会把旧歌抢播回来，覆盖 DJ 当前歌）
+        finalizeFallbackSong = songId;
+        finalizeFallbackTimer = window.setTimeout(() => {
+          finalizeFallbackTimer = null;
+          finalizeFallbackSong = null;
+          if (lastDjTargetSongId !== null && lastDjTargetSongId !== songId) return;
           if (trackName.value === songId) return; // 已由本地/DJ 状态驱动完成切歌
           runDjOp(-1, async () => {
+            if (lastDjTargetSongId !== null && lastDjTargetSongId !== songId) return;
             if (songId !== trackName.value) await playSong(songId);
             if (pendingSyncPosition > 0) {
               const target = pendingSyncPosition;
@@ -1302,11 +1485,12 @@ export const useMusicStore = defineStore("music", () => {
           });
         }, 3000);
       } else {
-        missingSongName.value = songId;
+        // 目标已变化的迟到合并失败不应污染新歌提示
+        if (lastDjTargetSongId === null || lastDjTargetSongId === songId) missingSongName.value = songId;
       }
     } catch (e) {
       console.warn("[MusicStore] 合并歌曲失败:", e);
-      missingSongName.value = songId;
+      if (lastDjTargetSongId === null || lastDjTargetSongId === songId) missingSongName.value = songId;
     }
   }
 
@@ -1333,7 +1517,12 @@ export const useMusicStore = defineStore("music", () => {
     // 正在传输其他歌时收到旧歌的迟到 transfer_failed：不打断当前传输、不设缺歌提示
     if (t.state !== "idle") {
       if (t.songName !== songId) return;
-      songTransfer.value = { state: "idle", songName: "", received: 0, total: 0, startedAt: 0, retryCount: 0, channel: null };
+      if (prefetchingSongId.value === songId) prefetchingSongId.value = null;
+      closeActiveP2PReceive();
+      clearFinalizeFallback();
+      resetSongTransfer();
+      lastChunkAt = 0;
+      transferRetry = 0;
     }
     // 仅当失败的是当前曲目时才提示"无这首歌"（迟到的旧歌失败不污染提示）
     if (songId && songId === trackName.value) missingSongName.value = songId;
@@ -1482,6 +1671,29 @@ export const useMusicStore = defineStore("music", () => {
     window.setTimeout(() => void broadcastSyncState(), 400);
   }
 
+  /**
+   * 从本地播放集合剔除已不存在的歌（删除歌曲 / 刷新歌单后调用）。
+   * 集合被清空时同步复位激活态；后端 active_list 已由 Rust delete_song / refresh_playlist 清理。
+   */
+  function prunePlaySet(removed: Iterable<string>): void {
+    if (playSet.value.size === 0) return;
+    const removeSet = new Set(removed);
+    const next = new Set([...playSet.value].filter((s) => !removeSet.has(s)));
+    if (next.size === playSet.value.size) return;
+    playSet.value = next;
+    if (next.size === 0) {
+      playSetActive.value = false;
+      playSetSource.value = "";
+    }
+  }
+
+  /** 歌单刷新后，把播放集合收敛到仍存在的歌曲（外部删文件 / 其他端更新） */
+  function reconcilePlaySetWithPlaylist(): void {
+    if (playSet.value.size === 0) return;
+    const available = new Set(playlist.value);
+    prunePlaySet([...playSet.value].filter((s) => !available.has(s)));
+  }
+
   /** 删除歌曲 */
   async function deleteSong(songName: string): Promise<boolean> {
     try {
@@ -1489,6 +1701,8 @@ export const useMusicStore = defineStore("music", () => {
       if (result.success) {
         // 删除成功：本地已无该歌，下次 DJ 播放时需重新 P2P
         localHasSongs.delete(songName);
+        // 播放集合同步剔除（否则集合里留下幽灵歌，之后集合操作会把它重新推回播放引擎）
+        prunePlaySet([songName]);
         await requestPlaylist();
       }
       return result.success;
@@ -1553,9 +1767,15 @@ export const useMusicStore = defineStore("music", () => {
        */
       const meta = songMeta.value[songName] ?? { path: "", tags: [], source: "" };
       const oldPrimary = playlistTags.value[songName]?.name;
+      const existingTags = (meta.tags ?? []).filter((t) => t);
+      /*
+       * 选中的 tag 已是这首歌的次要标签时，只是"把它提到首位当主标签"，
+       * 其它标签（含旧主标签）必须全部保留；只有选了一个全新标签时才替换旧主标签。
+       */
+      const tagAlreadyPresent = existingTags.includes(tag);
       const nextTags = [
         tag,
-        ...(meta.tags ?? []).filter((t) => t && t !== tag && t !== oldPrimary),
+        ...existingTags.filter((t) => t !== tag && (tagAlreadyPresent || t !== oldPrimary)),
       ];
       const result = await musicSetSongTags(songName, nextTags);
       if (result.success) {
@@ -1642,6 +1862,9 @@ export const useMusicStore = defineStore("music", () => {
       await musicSetPlaylist([...next]);
     } catch (e) {
       console.error("[MusicStore] 加入播放集合失败:", e);
+    } finally {
+      // 播放范围变化 → 下一首（随机预摇）可能已重摇
+      invalidateNextSongHint();
     }
     return added;
   }
@@ -1661,9 +1884,11 @@ export const useMusicStore = defineStore("music", () => {
     playSetActive.value = true;
     try {
       await musicSetPlaylist(songs);
+      invalidateNextSongHint();
       if (shuffle) {
         await musicSetPlayMode("shuffle");
         playMode.value = "shuffle";
+        invalidateNextSongHint();
         const pick = songs[Math.floor(Math.random() * songs.length)];
         await musicPlaySong(pick);
       } else {
@@ -1688,12 +1913,16 @@ export const useMusicStore = defineStore("music", () => {
         await musicClearPlaylist();
       } catch (e) {
         console.error("[MusicStore] 清空播放集合失败:", e);
+      } finally {
+        invalidateNextSongHint();
       }
     } else {
       try {
         await musicSetPlaylist([...next]);
       } catch (e) {
         console.error("[MusicStore] 更新播放集合失败:", e);
+      } finally {
+        invalidateNextSongHint();
       }
     }
   }
@@ -1707,6 +1936,8 @@ export const useMusicStore = defineStore("music", () => {
       await musicClearPlaylist();
     } catch (e) {
       console.error("[MusicStore] 清空播放集合失败:", e);
+    } finally {
+      invalidateNextSongHint();
     }
   }
 
@@ -1828,11 +2059,25 @@ export const useMusicStore = defineStore("music", () => {
 
   /** 新建空目录（字段模型；Rust 只登记 `_dirs`，不建 OS 文件夹） */
   async function createDir(path: string): Promise<{ ok: boolean; error?: string }> {
+    const normalized = path.trim().replace(/^\/+|\/+$/g, "");
+    if (!normalized) return { ok: false, error: "目录名不能为空" };
+    /*
+     * 同名目录已存在（由歌曲 path 派生或已登记空目录）→ 拒绝。
+     * 若放行，`_dirs` 会多出一条与歌曲派生节点同 path 的记录，空目录条目会与
+     * 歌曲条目重复计数（dirTree 的 "N 首" 变 N+1）。Rust 只校验系统目录与 `_dirs`，
+     * 看不到"仅由歌曲 path 派生的目录"，所以必须在调用前拦下。
+     */
+    const alreadyExists =
+      emptyDirs.value.includes(normalized) ||
+      Object.values(songMeta.value).some(
+        (m) => m.path === normalized || m.path.startsWith(`${normalized}/`),
+      );
+    if (alreadyExists) return { ok: false, error: `目录「${normalized}」已存在` };
     try {
-      const result = await musicCreateDir(path);
+      const result = await musicCreateDir(normalized);
       if (result.success) {
-        if (!emptyDirs.value.includes(path)) {
-          emptyDirs.value = [...emptyDirs.value, path].sort((a, b) => a.localeCompare(b, "zh"));
+        if (!emptyDirs.value.includes(normalized)) {
+          emptyDirs.value = [...emptyDirs.value, normalized].sort((a, b) => a.localeCompare(b, "zh"));
         }
         void requestPlaylist();
         return { ok: true };
@@ -1934,6 +2179,8 @@ export const useMusicStore = defineStore("music", () => {
 
   function handlePlayModeChange(payload: MusicPlayModePayload) {
     playMode.value = payload.mode;
+    // 模式变化会改变"下一首"（随机/顺序/单曲循环）→ 作废旧提示
+    invalidateNextSongHint();
   }
 
   function handleTrackChange(payload: MusicReadyPayload) {
@@ -1941,6 +2188,8 @@ export const useMusicStore = defineStore("music", () => {
     duration.value = payload.duration;
     currentTime.value = 0;
     if (payload.has_prev !== undefined) hasPrev.value = payload.has_prev;
+    // DJ 切歌后旧的 reverse 服务连接不再有效，主动关闭（等 offer 的挂起也一并清掉）
+    closeReverseServes();
     // DJ 模式下歌自然结束自动切歌 → 尽快广播全量状态（听众端跟随切歌，而非只同步动作；
     // 100ms：trackName/duration 已就绪，广播越快听众端切歌打断下载越及时，时差越小）
     if (syncEnabled.value && isDj.value) {
@@ -1955,7 +2204,13 @@ export const useMusicStore = defineStore("music", () => {
     currentTime.value = 0;
     duration.value = 0;
     // 同步听歌无歌可播时复位 P2P 传输状态
-    songTransfer.value = { state: "idle", songName: "", received: 0, total: 0, startedAt: 0, retryCount: 0, channel: null };
+    prefetchingSongId.value = null;
+    closeActiveP2PReceive();
+    clearFinalizeFallback();
+    closeReverseServes();
+    resetSongTransfer();
+    lastChunkAt = 0;
+    transferRetry = 0;
   }
 
   function handlePlayError(payload: MusicPlayErrorPayload) {
@@ -2002,6 +2257,13 @@ export const useMusicStore = defineStore("music", () => {
     // 歌单刷新后，之前提示"无这首歌"的歌若已出现在歌单中则清除提示
     if (missingSongName.value && playlist.value.includes(missingSongName.value)) {
       missingSongName.value = null;
+    }
+    // 删除歌曲 / 外部删文件 / 其他端更新后：播放集合同步剔除已不在歌单里的歌，
+    // 避免幽灵成员留在播放列表，也避免后续集合操作把已删歌重新推回播放引擎
+    reconcilePlaySetWithPlaylist();
+    // 缓存的"下一首"若已不在歌单里（被删除/改名）也要作废，广播前会重新 peek
+    if (nextSongHint.value.songId && !playlist.value.includes(nextSongHint.value.songId)) {
+      invalidateNextSongHint();
     }
     // 歌单首次加载完成：同步广播可能早于歌单到达而被守卫跳过（playlist 空数组
     // 会被误判"缺歌"触发 P2P 下载），主动重取 DJ 最新状态对齐
@@ -2060,8 +2322,14 @@ export const useMusicStore = defineStore("music", () => {
       waitingForSongs.value = false;
       // v4.12：同步已关 → 预取失去意义，标记也一并清掉（否则重开同步后那首歌不会再被预取）
       prefetchingSongId.value = null;
+      // 关闭同步后，DJ 目标与旧传输回调全部失效；同时关掉挂起连接与兜底定时器
+      lastDjTargetSongId = null;
+      closeActiveP2PReceive();
+      clearFinalizeFallback();
+      closeReverseServes();
       resetSongTransfer();
       lastChunkAt = 0;
+      transferRetry = 0;
       stopTransferWatch();
     }
     // 自动切歌开关跟随同步状态：开启=听众等待 DJ；关闭=恢复本地自动播放
@@ -2103,7 +2371,13 @@ export const useMusicStore = defineStore("music", () => {
 
     if (action === "play") {
       const songId = evt.song_id;
+      if (typeof songId === "string" && songId) {
+        // 记录 DJ 目标歌（finalizeTransfer 的兜底定时器/起播用它判断是否已切歌）
+        lastDjTargetSongId = songId;
+      }
       if (typeof songId === "string" && songId && songId !== trackName.value) {
+        // 切到别的歌：属于旧歌的 3s 兜底定时器立即取消（同歌兜底保留）
+        clearFinalizeFallbackForOtherSong(songId);
         // DJ 切歌：若正在 P2P 传输旧歌，立即中断（避免误触/快速切歌时旧歌继续下载并播出来）
         if (songTransfer.value.state !== "idle" && songTransfer.value.songName !== songId) {
           console.warn("[MusicStore] DJ 切歌，中断旧歌传输:", songTransfer.value.songName, "→", songId);
@@ -2179,6 +2453,9 @@ export const useMusicStore = defineStore("music", () => {
     if (ts > 0 && ts < lastSyncTs) return;
     if (ts > lastSyncTs) lastSyncTs = ts;
 
+    // 记录 DJ 目标歌："" = DJ 无当前歌；null 仅表示尚未收到/已退出同步
+    lastDjTargetSongId = typeof songId === "string" ? songId : "";
+
     // 音量不同步：DJ 不控制听众音量，sync_state 里的 volume 字段忽略（音量纯本地）
     // 传歌方案同步
     if (evt.transfer_mode === "immediate" || evt.transfer_mode === "wait_all") {
@@ -2188,6 +2465,8 @@ export const useMusicStore = defineStore("music", () => {
     if (typeof songId === "string" && songId) {
       // DJ 切歌（本地当前歌曲不同）
       if (songId !== trackName.value) {
+        // 切到别的歌：属于旧歌的 3s 兜底定时器立即取消（同歌兜底保留）
+        clearFinalizeFallbackForOtherSong(songId);
         // DJ 切歌：若正在 P2P 传输旧歌，立即中断（避免误触/快速切歌时旧歌继续下载并播出来）
         if (songTransfer.value.state !== "idle" && songTransfer.value.songName !== songId) {
           console.warn("[MusicStore] DJ 切歌，中断旧歌传输:", songTransfer.value.songName, "→", songId);
@@ -2468,6 +2747,14 @@ export const useMusicStore = defineStore("music", () => {
         const me = useAuthStore().session?.id ?? null;
         const wasDj = isDj.value;
         isDj.value = !!uid && !!me && uid === me;
+        if (isDj.value && !wasDj) {
+          // 自己成为 DJ：退出听众态约束（旧 DJ 目标歌/旧兜底定时器不再适用）
+          lastDjTargetSongId = null;
+          clearFinalizeFallback();
+        } else if (wasDj && !isDj.value) {
+          // 从 DJ 退为听众：DJ 侧 reverse 服务连接不再需要
+          closeReverseServes();
+        }
         // 自动切歌跟随 DJ 身份：成为 DJ 恢复自动切歌；退为听众则播完等待 DJ 信号
         applyAutoNext();
         // 我成为 DJ → 立即广播当前全量状态，让听众对齐

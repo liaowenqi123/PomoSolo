@@ -29,6 +29,7 @@ import {
   type GardenOperationResult,
   type PunishmentResult,
 } from "../api/garden";
+import { localDateString, todayKey } from "../utils/today";
 
 // ===== 静态配置（参考 electron utils.js）=====
 
@@ -448,11 +449,9 @@ export const useGardenStore = defineStore("garden", () => {
 
   /** 今日是否可签到（本地时区日期，与 Rust today_date_string 本地时区对齐） */
   const canSignInToday = computed(() => {
-    const now = new Date();
-    const y = now.getFullYear();
-    const m = String(now.getMonth() + 1).padStart(2, "0");
-    const d = String(now.getDate()).padStart(2, "0");
-    const localDate = `${y}-${m}-${d}`;
+    // 依赖 todayKey：菜园子窗口常驻跨过 00:00 后，签到按钮自动恢复可用
+    void todayKey.value;
+    const localDate = localDateString();
     return data.value.signIn.lastDate !== localDate;
   });
 
@@ -491,6 +490,11 @@ export const useGardenStore = defineStore("garden", () => {
   ): Promise<boolean> {
     try {
       const result = await op();
+      // 后端返回 success:false 时带 error 字段；写入 lastError 供前端提示
+      // （例如解锁土地时金币不足/未达成条件，不能表现为“点了没反应”）
+      if (!result.success && result.error) {
+        lastError.value = result.error;
+      }
       applyResult(result);
       return result.success;
     } catch (e) {

@@ -253,6 +253,42 @@ async function main() {
     return "无 9999x 临时层级";
   });
 
+  await check("菜园子 3 列网格不被作物内容撑出 400px 窗口", async () => {
+    const garden = await browser.newPage({
+      viewport: { width: 400, height: 520, deviceScaleFactor: 1 },
+      freezeAnimations: true,
+    });
+    await garden.addInitScript(buildMockInitScript({ scenario: "garden-rich", quiet: true }));
+    await garden.goto(TARGETS["desktop-garden"].url);
+    await garden.waitForFunction(
+      "document.querySelectorAll('.garden-plot').length >= 3 && !!document.querySelector('.garden-grid')",
+      { timeout: 15000 },
+    );
+    const layout = await garden.evaluate(() => {
+      const grid = document.querySelector(".garden-grid");
+      if (!grid) return null;
+      const gr = grid.getBoundingClientRect();
+      const plots = [...document.querySelectorAll(".garden-plot")];
+      const cells = plots.slice(0, 3).map((el) => el.getBoundingClientRect());
+      return {
+        gridRight: gr.right,
+        maxRight: Math.max(...plots.map((el) => el.getBoundingClientRect().right)),
+        widths: cells.map((r) => Math.round(r.width)),
+      };
+    });
+    assert(layout, "找不到 .garden-grid");
+    assert(
+      layout.maxRight <= layout.gridRight + 0.5,
+      `菜园子网格右溢：最右格子 ${layout.maxRight.toFixed(1)} > 容器 ${layout.gridRight.toFixed(1)}（三列被内容撑开？）`,
+    );
+    assert(
+      Math.max(...layout.widths) - Math.min(...layout.widths) <= 1,
+      `首行三列不等宽：${layout.widths.join("/")}`,
+    );
+    await garden.close();
+    return `三列等宽 ${layout.widths[0]}px，无右溢`;
+  });
+
   const failed = checks.filter((c) => !c.ok);
   console.log("");
   console.log(`▸ 共 ${checks.length} 项，通过 ${checks.length - failed.length}，失败 ${failed.length}`);

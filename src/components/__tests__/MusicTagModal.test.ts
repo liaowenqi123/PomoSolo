@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { mount } from "@vue/test-utils";
 import MusicTagModal from "../MusicTagModal.vue";
 
@@ -154,5 +154,20 @@ describe("MusicTagModal.vue", () => {
     await wrapper.setProps({ visible: true });
     expect((wrapper.find(".tag-custom-input").element as HTMLInputElement).value).toBe("");
     wrapper.unmount();
+  });
+
+  it("Esc 在 document 捕获阶段关闭弹窗并阻止冒泡（不再误关底层音乐库）", async () => {
+    const wrapper = mountModal();
+    const outer = vi.fn();
+    document.addEventListener("keydown", outer);
+    try {
+      // 模拟焦点在底层元素上：Esc 冒泡到 document。弹窗的捕获监听应先关弹窗并阻止继续冒泡
+      document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      expect(wrapper.emitted("update:visible")?.[0]).toEqual([false]);
+      expect(outer).not.toHaveBeenCalled();
+    } finally {
+      document.removeEventListener("keydown", outer);
+      wrapper.unmount();
+    }
   });
 });

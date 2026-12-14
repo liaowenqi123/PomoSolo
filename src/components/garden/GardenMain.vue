@@ -133,7 +133,11 @@ async function handleHarvestAll() {
 
 /** 解锁土地 */
 async function handleUnlock(plotIndex: number) {
-  await store.unlockPlot(plotIndex);
+  const ok = await store.unlockPlot(plotIndex);
+  if (!ok) {
+    // 后端会校验金币/成就条件；失败时把原因显示在底部提示，避免按钮“点了没反应”
+    store.tip = store.lastError || "解锁失败，请检查金币或成就条件";
+  }
 }
 
 /** 关闭菜园子窗口 */

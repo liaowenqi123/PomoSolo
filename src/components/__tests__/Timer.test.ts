@@ -64,7 +64,7 @@ describe("Timer.vue", () => {
     expect(wrapper.find(".time-display").text()).toBe(store.displayTime);
   });
 
-  it("完成后应切换到 break 模式并保留当前预设时长", async () => {
+  it("完成后应切换到 break 模式并使用休息时长", async () => {
     const wrapper = mountComponent();
     const store = useTimerStore();
     // 通过推进时间触发完成
@@ -72,11 +72,10 @@ describe("Timer.vue", () => {
     vi.advanceTimersByTime(25 * 60 * 1000 + 1000);
     await wrapper.vm.$nextTick();
 
-    // complete 后自动切换到 break 模式（setModeKeepTime 保留 totalMs）
+    // complete 后自动切换到 break 模式，并恢复休息自己的时长（默认 05:00）
     expect(store.mode).toBe("break");
     expect(store.phase).toBe("ready");
     // todayCount 不再由 timer store 维护（由 stats store 通过 completionId 监听负责）
-    // setModeKeepTime 保留当前 totalMs，时间仍显示原工作时长
-    expect(wrapper.find(".time-display").text()).toBe("25:00");
+    expect(wrapper.find(".time-display").text()).toBe("05:00");
   });
 });

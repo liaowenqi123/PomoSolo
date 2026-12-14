@@ -439,6 +439,25 @@ describe("ForegroundWarning.vue", () => {
     expect(wrapper.find(".api-key-error-message").exists()).toBe(false);
   });
 
+  // ===== 防逃避：Esc / 点遮罩不能绕过警告计数 =====
+
+  it("按 Esc 不应关闭主警告弹窗（用户不能借此逃避警告计数）", async () => {
+    const wrapper = mountComponent({ visible: false, maxWarnings: 3 });
+    await flushPromises();
+    await wrapper.setProps({ visible: true });
+    await flushPromises();
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await flushPromises();
+
+    const updates = wrapper.emitted("update:visible") ?? [];
+    expect(updates.some((u) => u[0] === false)).toBe(false);
+    expect(wrapper.emitted("punishment")).toBeFalsy();
+    // 弹窗仍在，且警告次数没有增加
+    expect(wrapper.find(".warning-content").exists()).toBe(true);
+    expect(wrapper.find(".warning-count").text()).toContain("1 / 3");
+  });
+
   it("API Key 错误弹窗应显示配置提示", async () => {
     const wrapper = mountComponent({ visible: false });
     await flushPromises();

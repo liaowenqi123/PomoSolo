@@ -210,4 +210,93 @@ describe("useTimerStore", () => {
     expect(timer.planStepId).toBe(0);
     expect(timer.completionId).toBe(1);
   });
+
+  // ===== 工作/休息时长隔离（回归：25min 工作后休息曾继承 25:00） =====
+
+  it("25 分钟工作完成后进入休息应使用 05:00，而不是继承 25:00", () => {
+    const timer = useTimerStore();
+    timer.start();
+    vi.advanceTimersByTime(25 * 60 * 1000 + 1000);
+    expect(timer.mode).toBe("break");
+    expect(timer.totalMs).toBe(5 * 60 * 1000);
+    expect(timer.displayTime).toBe("05:00");
+  });
+
+  it("选中 45 分钟工作预设并完成后，休息仍是 05:00；休息完成回到 45:00", () => {
+    const timer = useTimerStore();
+    timer.setPresetTime(45);
+    expect(timer.displayTime).toBe("45:00");
+    timer.start();
+    vi.advanceTimersByTime(45 * 60 * 1000 + 1000);
+    expect(timer.mode).toBe("break");
+    expect(timer.displayTime).toBe("05:00");
+    timer.start();
+    vi.advanceTimersByTime(5 * 60 * 1000 + 1000);
+    expect(timer.mode).toBe("work");
+    expect(timer.displayTime).toBe("45:00");
+  });
+
+  it("手动切换工作/休息应恢复各模式记住的预设时长，而不是永远重置为 25/5", () => {
+    const timer = useTimerStore();
+    timer.setPresetTime(45);
+    timer.setMode("break");
+    timer.setPresetTime(10);
+    timer.setMode("work");
+    expect(timer.displayTime).toBe("45:00");
+    timer.setMode("break");
+    expect(timer.displayTime).toBe("10:00");
+  });
+
+  it("正向计时重置应回到 00:00，而不是 25:00", () => {
+    const timer = useTimerStore();
+    timer.setAppMode("stopwatch");
+    timer.start();
+    vi.advanceTimersByTime(3000);
+    // 必须从 00:00 开始累加（不能先被 start 重置成 25:00）
+    expect(timer.remainingMs).toBeGreaterThanOrEqual(3000);
+    expect(timer.remainingMs).toBeLessThan(10_000);
+    timer.reset();
+    expect(timer.phase).toBe("ready");
+    expect(timer.remainingMs).toBe(0);
+    expect(timer.displayTime).toBe("00:00");
+  });
+
+  it("正向计时切回单次应恢复工作模式时长，不残留 00:00", () => {
+    const timer = useTimerStore();
+    timer.setPresetTime(30);
+    timer.setAppMode("stopwatch");
+    expect(timer.displayTime).toBe("00:00");
+    timer.setAppMode("single");
+    expect(timer.displayTime).toBe("30:00");
+  });
+
+  it("正向计时重置：满 1 分钟发出统计信号（向下取整），不足 1 分钟不记", () => {
+    const timer = useTimerStore();
+    timer.setAppMode("stopwatch");
+    timer.start();
+    vi.advanceTimersByTime(2 * 60 * 1000 + 20_000); // 2 分 20 秒
+    timer.reset();
+    expect(timer.stopwatchDoneId).toBe(1);
+    expect(timer.lastStopwatchMinutes).toBe(2);
+
+    // 再计时 30 秒后重置：不足 1 分钟，不产生新的统计信号
+    timer.start();
+    vi.advanceTimersByTime(30_000);
+    timer.reset();
+    expect(timer.stopwatchDoneId).toBe(1);
+  });
+
+  it("正向计时切走：满 1 分钟也发出统计信号，并恢复单次模式时长", () => {
+    const timer = useTimerStore();
+    timer.setPresetTime(45);
+    timer.setAppMode("stopwatch");
+    timer.start();
+    vi.advanceTimersByTime(3 * 60 * 1000 + 10_000);
+    timer.pause();
+    // 暂停后允许切模式；离开正向时结算 3 分钟
+    timer.setAppMode("single");
+    expect(timer.stopwatchDoneId).toBe(1);
+    expect(timer.lastStopwatchMinutes).toBe(3);
+    expect(timer.displayTime).toBe("45:00");
+  });
 });

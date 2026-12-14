@@ -11,7 +11,7 @@
  *
  * 弹窗本身不负责持久化，只 emit 事件由父组件调用 store。
  */
-import { ref, watch, computed } from "vue";
+import { ref, watch, computed, onBeforeUnmount } from "vue";
 
 interface TagData {
   name: string;
@@ -146,8 +146,24 @@ function handleBackdropClick(e: MouseEvent) {
   }
 }
 
+/**
+ * Esc 关闭弹窗：在 document 捕获阶段监听。
+ * 只在遮罩上监听 keydown 不够——弹窗打开后焦点仍在底层元素上，Esc 事件不经过遮罩，
+ * 反而会落到 MusicPlayer 的全局 Esc 处理（收起/关闭底层音乐库）；若焦点在弹窗输入框内，
+ * 关闭弹窗后事件还会继续冒泡到 document，同样误关底层音乐库。捕获阶段拦截可同时解决两者。
+ */
+function handleDocumentKeydown(e: KeyboardEvent) {
+  if (e.key === "Escape") {
+    e.stopPropagation();
+    e.preventDefault();
+    close();
+  }
+}
+
+/** 遮罩自身的 keydown（真实事件由 document 捕获阶段处理；保留以兼容焦点在遮罩内的场景） */
 function handleKeydown(e: KeyboardEvent) {
   if (e.key === "Escape") {
+    e.stopPropagation();
     close();
   }
 }
@@ -223,6 +239,10 @@ function onAddCustom() {
 watch(
   () => props.visible,
   (v) => {
+    if (typeof document !== "undefined") {
+      if (v) document.addEventListener("keydown", handleDocumentKeydown, true);
+      else document.removeEventListener("keydown", handleDocumentKeydown, true);
+    }
     if (v) {
       customInput.value = "";
       customError.value = "";
@@ -231,7 +251,14 @@ watch(
       hueValue.value = 0;
     }
   },
+  { immediate: true },
 );
+
+onBeforeUnmount(() => {
+  if (typeof document !== "undefined") {
+    document.removeEventListener("keydown", handleDocumentKeydown, true);
+  }
+});
 </script>
 
 <template>

@@ -321,6 +321,73 @@ describe("App.vue", () => {
     }
   });
 
+  it("专注模式开启后切到正向计时应自动清除专注模式，并允许正常暂停", async () => {
+    const wrapper = await mountApp();
+    const timer = useTimerStore();
+    await toggleFocusMode(wrapper, true);
+    const vm = wrapper.vm as unknown as { focusModeEnabled: boolean };
+    expect(vm.focusModeEnabled).toBe(true);
+
+    // 切到正向：没有“完成番茄钟”的语义，必须自动退出专注模式
+    timer.setAppMode("stopwatch");
+    await wrapper.vm.$nextTick();
+    expect(vm.focusModeEnabled).toBe(false);
+
+    await wrapper.find(".btn-start").trigger("click");
+    expect(timer.phase).toBe("running");
+    await wrapper.find(".btn-start").trigger("click");
+    expect(timer.phase).toBe("paused");
+    timer.reset();
+  });
+
+  it("计划项完成后的 1s 间隙点重置，专注模式下也应触发惩罚并停止计划", async () => {
+    const wrapper = await mountApp();
+    const timer = useTimerStore();
+    const garden = useGardenStore();
+    const punishSpy = vi.spyOn(garden, "punish").mockResolvedValue({
+      hasLoss: false,
+      losses: [],
+      totalMinutes: 0,
+    });
+    timer.setAppMode("plan");
+    await addPlanItem(wrapper, "work");
+    await toggleFocusMode(wrapper, true);
+    await wrapper.find(".btn-start").trigger("click");
+    // 模拟计划项完成后的 1s 间隙：phase=ready 但 planRunning 仍为 true
+    timer.reset();
+    await wrapper.find(".btn-reset").trigger("click");
+    await flushPromises();
+    expect(punishSpy).toHaveBeenCalled();
+    const vm = wrapper.vm as unknown as { planRunning: boolean };
+    expect(vm.planRunning).toBe(false);
+  });
+
+  it("正向计时满 1 分钟重置：写入统计、累计菜园专注，但不触发连击清零/惩罚", async () => {
+    const wrapper = await mountApp();
+    const timer = useTimerStore();
+    const stats = useStatsStore();
+    const garden = useGardenStore();
+    const recordSpy = vi.spyOn(stats, "recordSession").mockImplementation(async () => {});
+    const recordFocusSpy = vi.spyOn(garden, "recordFocus").mockResolvedValue(true);
+    const addFocusSpy = vi.spyOn(garden, "addFocus").mockResolvedValue(true);
+    vi.useFakeTimers();
+    try {
+      timer.setAppMode("stopwatch");
+      timer.start();
+      await vi.advanceTimersByTimeAsync(2 * 60 * 1000 + 5000);
+      await wrapper.find(".btn-reset").trigger("click");
+      await flushPromises();
+      expect(recordSpy).toHaveBeenCalledWith(2, "正向计时");
+      expect(recordFocusSpy).not.toHaveBeenCalledWith(false);
+      expect(addFocusSpy).toHaveBeenCalledWith(2);
+      expect(timer.displayTime).toBe("00:00");
+      expect(timer.phase).toBe("ready");
+    } finally {
+      timer.reset();
+      vi.useRealTimers();
+    }
+  });
+
   // ===== 计划模式（颜色联动 + 执行）=====
 
   /** 添加计划项（通过模板按钮） */
@@ -417,6 +484,61 @@ describe("App.vue", () => {
     const vm = wrapper.vm as unknown as { planRunning: boolean; planCurrentIndex: number };
     expect(vm.planRunning).toBe(false);
     expect(timer.phase).toBe("ready");
+  });
+
+  it("运行中应用 AI 计划：应先停止当前计时并真正切到计划模式", async () => {
+    const wrapper = await mountApp();
+    const timer = useTimerStore();
+    const aiHelper = wrapper.findComponent({ name: "AIHelper" });
+    timer.start();
+    expect(timer.phase).toBe("running");
+
+    await aiHelper.vm.$emit("apply", [
+      { type: "work", minutes: 20, description: "数学" },
+      { type: "break", minutes: 5, description: "休息" },
+    ]);
+    await wrapper.vm.$nextTick();
+
+    expect(timer.appMode).toBe("plan");
+    expect(timer.phase).toBe("ready");
+    const vm = wrapper.vm as unknown as {
+      planRunning: boolean;
+      planCurrentIndex: number;
+      planList: Array<{ minutes: number; note: string }>;
+    };
+    expect(vm.planRunning).toBe(false);
+    expect(vm.planCurrentIndex).toBe(-1);
+    expect(vm.planList.map((p) => p.minutes)).toEqual([20, 5]);
+    expect(vm.planList[0].note).toBe("数学");
+    timer.reset();
+  });
+
+  it("计划暂停中应用 AI 计划：应清掉旧计划运行态与旧索引", async () => {
+    const wrapper = await mountApp();
+    const timer = useTimerStore();
+    const aiHelper = wrapper.findComponent({ name: "AIHelper" });
+    timer.setAppMode("plan");
+    await addPlanItem(wrapper, "work");
+    await wrapper.find(".btn-start").trigger("click");
+    timer.pause();
+    await wrapper.vm.$nextTick();
+
+    await aiHelper.vm.$emit("apply", [
+      { type: "work", minutes: 30, description: "英语" },
+    ]);
+    await wrapper.vm.$nextTick();
+
+    const vm = wrapper.vm as unknown as {
+      planRunning: boolean;
+      planCurrentIndex: number;
+      planList: Array<{ minutes: number }>;
+    };
+    expect(timer.appMode).toBe("plan");
+    expect(timer.phase).toBe("ready");
+    expect(vm.planRunning).toBe(false);
+    expect(vm.planCurrentIndex).toBe(-1);
+    expect(vm.planList.map((p) => p.minutes)).toEqual([30]);
+    timer.reset();
   });
 
   // ===== 菜园子联动（v3 隔离架构：完成/中断统一信号）=====

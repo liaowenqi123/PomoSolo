@@ -154,6 +154,18 @@ describe("Modal.vue", () => {
     expect(wrapper.emitted()["update:visible"]).toBeFalsy();
   });
 
+  it("closeOnEscape=false 时 ESC 不应关闭（强制确认弹窗）", async () => {
+    const wrapper = mountComponent({ visible: false, closeOnEscape: false });
+    await wrapper.setProps({ visible: true });
+    await wrapper.vm.$nextTick();
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await wrapper.vm.$nextTick();
+
+    expect(wrapper.emitted()["update:visible"]).toBeFalsy();
+    expect(wrapper.emitted()["close"]).toBeFalsy();
+  });
+
   it("width 属性应设置容器的 maxWidth 样式", () => {
     const wrapper = mountComponent({
       visible: true,

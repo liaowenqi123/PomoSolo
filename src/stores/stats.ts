@@ -7,6 +7,7 @@
 import { defineStore, acceptHMRUpdate } from "pinia";
 import { ref, computed } from "vue";
 import { readData, writeData, type JsonObject } from "../api/data";
+import { refreshToday, todayKey } from "../utils/today";
 
 /** 统计数据结构（对应 electron dataStore.js getStats()） */
 export interface StatsData {
@@ -87,8 +88,8 @@ export const useStatsStore = defineStore("stats", () => {
 
   /** 今日专注时长（分钟） */
   const todayMinutes = computed(() => {
-    // Bug 10: 统一用 toDateString()，与 todayCount 的日期标记一致
-    const todayStr = new Date().toDateString();
+    // 依赖响应式 todayKey：跨天/睡眠唤醒后自动按新的一天重新汇总
+    const todayStr = todayKey.value;
     return stats.value.statisticsHistory
       .filter((h) => h.date === todayStr)
       .reduce((sum, h) => sum + (h.minutes || 0), 0);
@@ -96,7 +97,7 @@ export const useStatsStore = defineStore("stats", () => {
 
   /** 最近 7 天的历史聚合 */
   const last7Days = computed(() => {
-    const now = new Date();
+    const now = new Date(todayKey.value);
     const result: { label: string; date: string; minutes: number; count: number }[] = [];
     for (let i = 6; i >= 0; i--) {
       const d = new Date(now);
@@ -175,6 +176,7 @@ export const useStatsStore = defineStore("stats", () => {
   /** 记录一次完成的番茄钟 */
   async function recordSession(minutes: number, note?: string): Promise<void> {
     const now = new Date();
+    refreshToday();
     // Bug 9: 跨天时先重置 todayCount，避免沿用昨日计数
     const today = now.toDateString();
     if (stats.value.date !== today) {
@@ -201,6 +203,19 @@ export const useStatsStore = defineStore("stats", () => {
     await persist();
   }
 
+  /**
+   * 跨天同步：把“今天”切到系统当前日期；若确实跨天则归零今日计数并写回。
+   * 由 App 监听 todayKey 调用；也用于窗口重新获得焦点后的兜底。
+   */
+  async function syncToday(): Promise<void> {
+    const today = new Date().toDateString();
+    if (stats.value.date !== today) {
+      stats.value.date = today;
+      stats.value.todayCount = 0;
+      await persist();
+    }
+  }
+
   return {
     stats,
     loaded,
@@ -213,6 +228,7 @@ export const useStatsStore = defineStore("stats", () => {
     persist,
     recordSession,
     resetToday,
+    syncToday,
   };
 });
 

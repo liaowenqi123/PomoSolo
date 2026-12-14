@@ -276,6 +276,9 @@ watch(
     }
     // 打开面板时主动检查"自己是否还在房间"（所见即所得：若已掉线立即自动重连）
     if (currentRoom.value && view.value === "room") {
+      // 关闭弹窗时 stopRefresh 停掉了心跳/刷新；重新打开需恢复，否则成员列表与排名不再更新、
+      // 心跳也不会再发（服务器可能把仍在房间的自己判为掉线）
+      startRefresh();
       window.setTimeout(() => void checkRoomPresence(), 500);
     }
   },

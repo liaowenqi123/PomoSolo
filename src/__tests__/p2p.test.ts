@@ -145,9 +145,9 @@ describe("p2p 信令路由", () => {
       setRemoteDescription: vi.fn().mockResolvedValue(undefined),
       createAnswer: vi.fn().mockResolvedValue({ type: "answer", sdp: "x" }),
       setLocalDescription: vi.fn().mockResolvedValue(undefined),
-      ondatachannel: null,
-      onicecandidate: null,
-      onconnectionstatechange: null,
+      ondatachannel: null as ((e: unknown) => void) | null,
+      onicecandidate: null as ((e: unknown) => void) | null,
+      onconnectionstatechange: null as (() => void) | null,
       connectionState: "new",
     };
     vi.stubGlobal(
@@ -225,11 +225,14 @@ describe("p2p 信令路由", () => {
     // 唯一挂起项被消费 → 应答流程发起
     await vi.waitFor(() => expect(signal).toHaveBeenCalled());
     handle.close();
+    // 修复后语义：offer 已到达并建连，handle.close() 必须真正关闭底层连接（不再只是清挂起定时器）
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    const closeCallsAfterHandleClose = closeSpy.mock.calls.length;
     // 挂起表已清空：后续无挂起 offer 静默忽略
     expect(() =>
       handlePeerSignal({ type: "peer:offer", from_user_id: "holder-user-id", sdp: { type: "offer" } }),
     ).not.toThrow();
-    expect(closeSpy).not.toHaveBeenCalled(); // 新 offer 未建连
+    expect(closeSpy).toHaveBeenCalledTimes(closeCallsAfterHandleClose); // 新 offer 未建连，不会再多关一次
   });
 
   it("peer:ice 早于 offer 到达时缓冲，offer 建连后注入（关键 srflx 候选不丢失）", async () => {
@@ -991,5 +994,84 @@ describe("p2p 信令路由", () => {
     );
     await vi.waitFor(() => expect(onDuplexComplete).toHaveBeenCalledTimes(1));
     expect(onError).not.toHaveBeenCalled();
+  });
+});
+
+describe("p2pReceive 句柄关闭语义（v4.12 修复）", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  function stubPc() {
+    const closeSpy = vi.fn();
+    const fakePc = {
+      close: closeSpy,
+      setRemoteDescription: vi.fn().mockResolvedValue(undefined),
+      createAnswer: vi.fn().mockResolvedValue({ type: "answer", sdp: "x" }),
+      setLocalDescription: vi.fn().mockResolvedValue(undefined),
+      ondatachannel: null,
+      onicecandidate: null,
+      onconnectionstatechange: null,
+      connectionState: "new",
+    };
+    vi.stubGlobal(
+      "RTCPeerConnection",
+      vi.fn().mockImplementation(() => fakePc),
+    );
+    return { fakePc, closeSpy };
+  }
+
+  it("offer 建连后 handle.close() 真正关闭 pc；关闭后迟到 onOpen/onError 不再触发；二次 close 幂等", async () => {
+    const { fakePc, closeSpy } = stubPc();
+    const onOpen = vi.fn();
+    const onError = vi.fn();
+    const handle = p2pReceive({
+      peerId: "peer-A",
+      role: "answerer",
+      signal: vi.fn().mockResolvedValue(undefined),
+      callbacks: { onOpen, onError },
+    });
+    handlePeerSignal({ type: "peer:offer", from_user_id: "peer-A", sdp: { type: "offer" } });
+    expect(typeof fakePc.onconnectionstatechange).toBe("function");
+    const fireConnState = (next: string) => {
+      fakePc.connectionState = next;
+      (fakePc.onconnectionstatechange as unknown as () => void)();
+    };
+    // 建连成功 → onOpen 正常触发
+    fireConnState("connected");
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    // 调用方关闭（切歌/新传输）→ pc 真正关闭
+    handle.close();
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    // 关闭后迟到事件不再回调
+    fireConnState("failed");
+    expect(onError).not.toHaveBeenCalled();
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    // 二次 close 幂等
+    handle.close();
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("同一 peer 重复注册接收：旧等待定时器不会误报旧 onError / 误删新挂起", async () => {
+    vi.useFakeTimers();
+    const oldError = vi.fn();
+    const newError = vi.fn();
+    p2pReceive({
+      peerId: "peer-X",
+      role: "answerer",
+      timeoutMs: 1000,
+      callbacks: { onError: oldError },
+    });
+    const fresh = p2pReceive({
+      peerId: "peer-X",
+      role: "answerer",
+      timeoutMs: 1000,
+      callbacks: { onError: newError },
+    });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(oldError).not.toHaveBeenCalled();
+    expect(newError).toHaveBeenCalledTimes(1);
+    fresh.close();
   });
 });

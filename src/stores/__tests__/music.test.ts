@@ -2059,4 +2059,250 @@ describe("useMusicStore", () => {
       // 但文件确实被合并落盘了（预取的目的就是"备好"）
     });
   });
+
+  // ===== v4.12 审计修复回归：旧传输回调 / 3s 兜底 / failed 重试 / nextSongHint / 删除 / 目录 / 标签 =====
+
+  describe("v4.12 审计修复回归", () => {
+    function setupListener(cur: string, list: string[]) {
+      const s = useMusicStore();
+      s.setSyncEnabled(true);
+      s.isDj = false;
+      s.djUserId = "dj-1";
+      s.handlePlaylist({ songs: list.map((n) => songObj(n, "", [], "")) });
+      s.trackName = cur;
+      s.playing = true;
+      return s;
+    }
+
+    it("3s 兜底定时器：DJ 在 3s 内切到本地歌后，旧歌不得被抢播回来", async () => {
+      vi.useFakeTimers();
+      try {
+        const s = useMusicStore();
+        s.setSyncEnabled(true);
+        s.isDj = false;
+        s.djUserId = "dj-1";
+        s.handlePlaylist({ songs: [songObj("old.mp3", "", [], ""), songObj("c.mp3", "", [], "")] });
+        s.trackName = "old.mp3";
+        s.playing = true;
+        musicSyncApi.musicSyncRequestSong.mockResolvedValue(undefined);
+        musicApi.musicFinalizeSong.mockResolvedValue({ success: true });
+        musicApi.musicPlaySongAt.mockResolvedValue(undefined);
+        const base = Date.now();
+        // DJ 切到本地缺失的 b → 下载
+        s.handleSyncWsEvent({
+          type: "music:sync_state", song_id: "b.mp3", playing: true, position_ms: 10000, timestamp_server: base,
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(s.songTransfer.songName).toBe("b.mp3");
+        // 下载完成 → 起播 b（真实环境由 Rust 事件把 trackName 置为 b）
+        s.handleSyncWsEvent({ type: "music:transfer_done", song_id: "b.mp3", total_chunks: 2 });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(musicApi.musicPlaySongAt).toHaveBeenCalled();
+        s.handleTrackChange({ name: "b.mp3", duration: 200 });
+        // 1s 后 DJ 切到本地已有 c（听众跟播 c）
+        await vi.advanceTimersByTimeAsync(1000);
+        s.handleSyncWsEvent({
+          type: "music:sync_state", song_id: "c.mp3", playing: true, position_ms: 0, timestamp_server: base + 2000,
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        s.handleTrackChange({ name: "c.mp3", duration: 200 });
+        expect(s.trackName).toBe("c.mp3");
+        musicApi.musicPlaySong.mockClear();
+        // 越过原 3s 兜底触发点：旧定时器已被取消/作废，不得播放 b
+        await vi.advanceTimersByTimeAsync(3200);
+        expect(musicApi.musicPlaySong).not.toHaveBeenCalledWith("b.mp3");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("切歌后旧 P2P 会话：句柄被真正 close，旧 onChunk/onComplete/onError 一律失效", async () => {
+      const s = setupListener("old.mp3", ["old.mp3", "c.mp3"]);
+      const closeSpy = vi.fn();
+      p2pApi.p2pReceive.mockReturnValue({ close: closeSpy });
+      musicSyncApi.musicSyncRequestSong.mockResolvedValue(undefined);
+      musicSyncApi.musicReceiveSongChunkBin.mockResolvedValue({ success: true });
+      const base = Date.now();
+      // DJ 播 b（本地缺失）→ 挂起 P2P 接收
+      s.handleSyncWsEvent({
+        type: "music:sync_state", song_id: "b.mp3", playing: true, position_ms: 0, timestamp_server: base,
+      });
+      await vi.waitFor(() => expect(p2pApi.p2pReceive).toHaveBeenCalledTimes(1));
+      const oldOpts = p2pApi.p2pReceive.mock.calls[0][0] as P2PReceiveOpts;
+      // DJ 切到本地已有 c → 中断旧传输（真正 close 旧句柄）
+      s.handleSyncWsEvent({
+        type: "music:sync_state", song_id: "c.mp3", playing: true, position_ms: 0, timestamp_server: base + 1000,
+      });
+      await vi.waitFor(() => expect(musicApi.musicPlaySong).toHaveBeenCalledWith("c.mp3"));
+      expect(closeSpy).toHaveBeenCalled();
+      // 旧会话迟到分片：抛 stale 让 p2p 层关旧连接，不落盘、不改当前状态
+      await expect(oldOpts.onChunk(new Uint8Array([1]), 0, 2)).rejects.toThrow();
+      expect(musicSyncApi.musicReceiveSongChunkBin).not.toHaveBeenCalled();
+      // 旧会话 onComplete / onError：不 finalize、不 reverse、不重试
+      oldOpts.callbacks.onComplete();
+      oldOpts.callbacks.onError("旧连接断开");
+      await new Promise((r) => setTimeout(r, 0));
+      expect(musicApi.musicFinalizeSong).not.toHaveBeenCalled();
+      expect(musicSyncApi.musicSyncReverseRequest).not.toHaveBeenCalled();
+      expect(p2pApi.p2pReceive).toHaveBeenCalledTimes(1);
+      expect(s.songTransfer.state).toBe("idle");
+    });
+
+    it("旧歌迟到服务器分片不会关掉当前新歌的 P2P 接收", async () => {
+      const s = setupListener("old.mp3", ["old.mp3"]);
+      const close1 = vi.fn();
+      const close2 = vi.fn();
+      p2pApi.p2pReceive.mockReturnValueOnce({ close: close1 }).mockReturnValueOnce({ close: close2 });
+      musicSyncApi.musicSyncRequestSong.mockResolvedValue(undefined);
+      const base = Date.now();
+      s.handleSyncWsEvent({
+        type: "music:sync_state", song_id: "b.mp3", playing: true, position_ms: 0, timestamp_server: base,
+      });
+      await vi.waitFor(() => expect(p2pApi.p2pReceive).toHaveBeenCalledTimes(1));
+      // DJ 切到另一个缺失歌 c → 中断 b、为 c 挂起新的 P2P 接收
+      s.handleSyncWsEvent({
+        type: "music:sync_state", song_id: "c.mp3", playing: true, position_ms: 0, timestamp_server: base + 1000,
+      });
+      await vi.waitFor(() => expect(p2pApi.p2pReceive).toHaveBeenCalledTimes(2));
+      expect(close1).toHaveBeenCalled();
+      expect(s.songTransfer.songName).toBe("c.mp3");
+      // 旧歌 b 的迟到服务器分片：必须忽略，不得 close 新歌 c 的 P2P 接收
+      s.handleSyncWsEvent({
+        type: "music:song_chunk", song_id: "b.mp3", chunk_index: 0, total_chunks: 2, data_base64: "AQ==",
+      });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(close2).not.toHaveBeenCalled();
+      expect(s.songTransfer.songName).toBe("c.mp3");
+      expect(s.songTransfer.channel).toBeNull();
+      expect(musicApi.musicReceiveSongChunk).not.toHaveBeenCalled();
+    });
+
+    it("旧歌请求在途时被切歌：旧请求失败不得把新传输打成 failed", async () => {
+      const s = setupListener("old.mp3", ["old.mp3"]);
+      let rejectOld: (e: Error) => void = () => {};
+      musicSyncApi.musicSyncRequestSong
+        .mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectOld = reject; }))
+        .mockResolvedValue(undefined);
+      const base = Date.now();
+      s.handleSyncWsEvent({
+        type: "music:sync_state", song_id: "b.mp3", playing: true, position_ms: 0, timestamp_server: base,
+      });
+      await vi.waitFor(() => expect(musicSyncApi.musicSyncRequestSong).toHaveBeenCalledTimes(1));
+      // DJ 切到 c（缺失）→ 新传输 c
+      s.handleSyncWsEvent({
+        type: "music:sync_state", song_id: "c.mp3", playing: true, position_ms: 0, timestamp_server: base + 1000,
+      });
+      await vi.waitFor(() => expect(s.songTransfer.songName).toBe("c.mp3"));
+      // 旧 b 的请求此时失败 → 不得覆盖 c 的传输状态
+      rejectOld(new Error("WebSocket 未连接"));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(s.songTransfer.songName).toBe("c.mp3");
+      expect(s.songTransfer.state).not.toBe("failed");
+    });
+
+    it("request_song 本地失败后：同歌再次广播会清除 failed 并重试", async () => {
+      const s = setupListener("old.mp3", ["old.mp3"]);
+      musicSyncApi.musicSyncRequestSong
+        .mockRejectedValueOnce(new Error("WebSocket 未连接"))
+        .mockResolvedValue(undefined);
+      const base = Date.now();
+      s.handleSyncWsEvent({
+        type: "music:sync_state", song_id: "miss.mp3", playing: true, position_ms: 0, timestamp_server: base,
+      });
+      await vi.waitFor(() => expect(s.songTransfer.state).toBe("failed"));
+      expect(musicSyncApi.musicSyncRequestSong).toHaveBeenCalledTimes(1);
+      // DJ 暂停再广播同歌（ts 更新）：failed 同歌应允许重新请求
+      s.handleSyncWsEvent({
+        type: "music:sync_state", song_id: "miss.mp3", playing: false, position_ms: 0, timestamp_server: base + 500,
+      });
+      await vi.waitFor(() => expect(musicSyncApi.musicSyncRequestSong).toHaveBeenCalledTimes(2));
+      expect(s.songTransfer.songName).toBe("miss.mp3");
+      expect(s.songTransfer.state).not.toBe("failed");
+    });
+
+    it("播放模式变化后 nextSongHint 失效：下一次广播重新 peek，不再发旧 next_song_id", async () => {
+      const s = useMusicStore();
+      s.setSyncEnabled(true);
+      s.isDj = true;
+      s.trackName = "a.mp3";
+      s.playing = true;
+      musicApi.musicPeekNext.mockResolvedValueOnce("b.mp3").mockResolvedValueOnce("a.mp3");
+      await s.broadcastSyncState();
+      expect((musicSyncApi.musicSyncState.mock.calls[0][0] as { nextSongId?: string }).nextSongId).toBe("b.mp3");
+      await s.cyclePlayMode(); // shuffle -> order
+      await s.broadcastSyncState();
+      expect(musicApi.musicPeekNext).toHaveBeenCalledTimes(2);
+      // 新模式 peek 返回当前歌 → 不应再带旧 b.mp3
+      expect((musicSyncApi.musicSyncState.mock.calls[1][0] as { nextSongId?: string }).nextSongId).toBeUndefined();
+    });
+
+    it("updateSongTag：选已有次要标签时提到首位并保留旧主标签", async () => {
+      const s = useMusicStore();
+      s.handlePlaylist({
+        songs: [{ name: "a.mp3", tag: "学习", tags: ["学习", "安静"], path: "导入", source: "" }],
+      });
+      const ok = await s.updateSongTag("a.mp3", "安静", null);
+      expect(ok).toBe(true);
+      expect(musicApi.musicSetSongTags).toHaveBeenCalledWith("a.mp3", ["安静", "学习"]);
+      expect(s.songMeta["a.mp3"].tags).toEqual(["安静", "学习"]);
+    });
+
+    it("createDir：同名目录已存在（由歌曲路径派生）时拒绝创建，dirTree 计数不重复", async () => {
+      const s = useMusicStore();
+      s.handlePlaylist({
+        songs: [{ name: "a.mp3", tag: "自定义", tags: [], path: "导入", source: "" }],
+      });
+      expect(s.dirTree[0].count).toBe(1);
+      const res = await s.createDir("导入");
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain("已存在");
+      expect(musicApi.musicCreateDir).not.toHaveBeenCalled();
+      expect(s.dirTree[0].count).toBe(1);
+    });
+
+    it("dirTree：空目录注册表与已有歌曲目录同名时不重复计数", () => {
+      const s = useMusicStore();
+      s.handlePlaylist({
+        songs: [{ name: "a.mp3", tag: "自定义", tags: [], path: "导入/周杰伦", source: "" }],
+        dirs: ["导入", "纯空目录"],
+      });
+      const imp = s.dirTree.find((n: { path: string }) => n.path === "导入")!;
+      expect(imp.subtreeCount).toBe(1);
+      expect(imp.count).toBe(0);
+      expect(s.dirTree.map((n: { path: string }) => n.path)).toContain("纯空目录");
+    });
+
+    it("deleteSong：成功后从播放集合剔除，集合清空时复位激活态", async () => {
+      const s = useMusicStore();
+      s.handlePlaylist({
+        songs: [songObj("a.mp3", "", [], ""), songObj("b.mp3", "", [], "")],
+      });
+      await s.addSongsToPlaylist(["a.mp3", "b.mp3"]);
+      musicApi.musicDeleteSong.mockResolvedValue({ success: true });
+      await s.deleteSong("b.mp3");
+      expect(s.playSet).toEqual(new Set(["a.mp3"]));
+      await s.deleteSong("a.mp3");
+      expect(s.playSet.size).toBe(0);
+      expect(s.playSetActive).toBe(false);
+      expect(s.playSetSource).toBe("");
+    });
+
+    it("handlePlaylist：歌单里消失的歌从播放集合剔除；之后集合不会把已删歌推回引擎", async () => {
+      const s = useMusicStore();
+      s.handlePlaylist({
+        songs: [songObj("a.mp3", "", [], ""), songObj("b.mp3", "", [], "")],
+      });
+      await s.addSongsToPlaylist(["a.mp3", "b.mp3"]);
+      s.handlePlaylist({ songs: [songObj("a.mp3", "", [], "")] });
+      expect(s.playSet).toEqual(new Set(["a.mp3"]));
+      musicApi.musicSetPlaylist.mockClear();
+      await s.playCollection(false);
+      expect(musicApi.musicSetPlaylist).toHaveBeenLastCalledWith(["a.mp3"]);
+      // 全部消失 → 集合清空并复位
+      s.handlePlaylist({ songs: [] });
+      expect(s.playSet.size).toBe(0);
+      expect(s.playSetActive).toBe(false);
+    });
+  });
 });

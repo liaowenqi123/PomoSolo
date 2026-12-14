@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { mount } from "@vue/test-utils";
+import { mount, flushPromises } from "@vue/test-utils";
 import { reactive } from "vue";
 import { setActivePinia, createPinia } from "pinia";
+import { useSettingsStore } from "@/stores/settings";
 
 // Mock @tauri-apps/api/event（useTauriEvent 依赖 listen）
 vi.mock("@tauri-apps/api/event", () => ({
@@ -956,6 +957,144 @@ describe("MusicPlayer.vue", () => {
     expect(mockStore.clearFilters).toHaveBeenCalled();
     expect(wrapper.find(".music-playlist").isVisible()).toBe(true);
     expect(wrapper.find(".music-playlist__collection").exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("同步听歌听众：右键「播放」禁用，不调用 playSong（与行点击一致）", async () => {
+    mockStore = makeStore({
+      playlist: ["a.mp3", "b.mp3"],
+      filteredSongs: ["a.mp3", "b.mp3"],
+      trackName: "a.mp3",
+      syncEnabled: true,
+      isDj: false,
+      selection: new Set(["b.mp3"]),
+    });
+    const wrapper = mountComponent();
+    await openFullLibrary(wrapper);
+    await wrapper.findAll(".music-playlist__item")[1].trigger("contextmenu", { clientX: 100, clientY: 100 });
+    const menu = ctxMenuEl();
+    expect(menu).toBeTruthy();
+    const playBtn = [...menu!.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("播放"),
+    )!;
+    expect(playBtn.hasAttribute("disabled")).toBe(true);
+    playBtn.click();
+    await wrapper.vm.$nextTick();
+    expect(mockStore.playSong).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("删除所选：跳过正在播放的当前歌，toast 如实报告成功/跳过数量", async () => {
+    mockStore = makeStore({
+      playlist: ["a.mp3", "b.mp3"],
+      filteredSongs: ["a.mp3", "b.mp3"],
+      trackName: "a.mp3",
+      selection: new Set(["a.mp3", "b.mp3"]),
+      deleteSong: vi.fn(async () => true),
+    });
+    const wrapper = mountComponent();
+    await openFullLibrary(wrapper);
+    await wrapper.findAll(".music-playlist__item")[0].trigger("contextmenu", { clientX: 100, clientY: 100 });
+    const menu = ctxMenuEl();
+    const delBtn = [...menu!.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("删除所选"),
+    )!;
+    delBtn.click();
+    await wrapper.vm.$nextTick();
+    delBtn.click();
+    await flushPromises();
+    // 当前歌 a.mp3 被跳过（Rust 会拒绝），只删 b.mp3
+    expect(mockStore.deleteSong).toHaveBeenCalledTimes(1);
+    expect(mockStore.deleteSong).toHaveBeenCalledWith("b.mp3");
+    expect(wrapper.find(".music-toast").text()).toContain("已删除 1 首");
+    expect(wrapper.find(".music-toast").text()).toContain("1 首正在播放未删除");
+    wrapper.unmount();
+  });
+
+  it("删除所选：deleteSong 返回 false 时 toast 报告失败数，不虚报成功", async () => {
+    mockStore = makeStore({
+      playlist: ["a.mp3", "b.mp3"],
+      filteredSongs: ["a.mp3", "b.mp3"],
+      selection: new Set(["a.mp3", "b.mp3"]),
+      deleteSong: vi.fn(async () => false),
+    });
+    const wrapper = mountComponent();
+    await openFullLibrary(wrapper);
+    await wrapper.findAll(".music-playlist__item")[0].trigger("contextmenu", { clientX: 100, clientY: 100 });
+    const menu = ctxMenuEl();
+    const delBtn = [...menu!.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("删除所选"),
+    )!;
+    delBtn.click();
+    await wrapper.vm.$nextTick();
+    delBtn.click();
+    await flushPromises();
+    expect(wrapper.find(".music-toast").text()).toContain("已删除 0 首");
+    expect(wrapper.find(".music-toast").text()).toContain("2 首删除失败");
+    wrapper.unmount();
+  });
+
+  it("设置开关：showShuffleBtn/showVolumeBtn/showDeviceBtn=false 时对应控件不渲染（v-if）", () => {
+    const settings = useSettingsStore();
+    settings.settings.showShuffleBtn = false;
+    settings.settings.showVolumeBtn = false;
+    settings.settings.showDeviceBtn = false;
+    const wrapper = mountComponent();
+    expect(wrapper.find(".music-btn--mode").exists()).toBe(false);
+    expect(wrapper.find(".music-volume").exists()).toBe(false);
+    expect(wrapper.find(".music-device").exists()).toBe(false);
+    // 其它控制不受影响
+    expect(wrapper.find(".music-btn--prev").exists()).toBe(true);
+    expect(wrapper.find(".music-btn--play").exists()).toBe(true);
+    expect(wrapper.find(".music-btn--next").exists()).toBe(true);
+    expect(wrapper.find(".music-playlist-btn").exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("标签弹窗内 pointerdown 不关底层音乐库；Esc 只关弹窗不收起音乐库", async () => {
+    mockStore = makeStore({
+      playlist: ["a.mp3"],
+      filteredSongs: ["a.mp3"],
+      trackName: "a.mp3",
+      songMeta: { "a.mp3": { path: "", tags: ["学习"], source: "" } },
+    });
+    const wrapper = mountComponent();
+    await openFullLibrary(wrapper);
+    await wrapper.find(".music-playlist__tag").trigger("click");
+    expect(wrapper.find(".music-tag-modal").exists()).toBe(true);
+    expect(wrapper.find(".music-playlist").isVisible()).toBe(true);
+    // 在弹窗内按下：不能被当成"面板外按下"关掉底层音乐库
+    await wrapper.find(".music-tag-modal .tag-option").trigger("pointerdown");
+    expect(wrapper.find(".music-playlist").isVisible()).toBe(true);
+    // Esc：弹窗自己在 document 捕获阶段关闭并阻止冒泡，底层音乐库保持打开
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await wrapper.vm.$nextTick();
+    expect(wrapper.find(".music-tag-modal").exists()).toBe(false);
+    expect(wrapper.find(".music-playlist").isVisible()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("设置开关分别生效：隐藏单个控件不影响同一行的其它控件", () => {
+    const settings = useSettingsStore();
+    settings.settings.showVolumeBtn = false;
+    let wrapper = mountComponent();
+    expect(wrapper.find(".music-volume").exists()).toBe(false);
+    expect(wrapper.find(".music-device").exists()).toBe(true);
+    expect(wrapper.find(".music-btn--mode").exists()).toBe(true);
+    wrapper.unmount();
+
+    settings.settings.showVolumeBtn = true;
+    settings.settings.showDeviceBtn = false;
+    wrapper = mountComponent();
+    expect(wrapper.find(".music-device").exists()).toBe(false);
+    expect(wrapper.find(".music-volume").exists()).toBe(true);
+    wrapper.unmount();
+
+    settings.settings.showDeviceBtn = true;
+    settings.settings.showShuffleBtn = false;
+    wrapper = mountComponent();
+    expect(wrapper.find(".music-btn--mode").exists()).toBe(false);
+    expect(wrapper.find(".music-btn--play").exists()).toBe(true);
     wrapper.unmount();
   });
 });

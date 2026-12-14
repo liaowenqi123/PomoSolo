@@ -38,13 +38,20 @@ const presets = ref<PresetsData>({
   work: [...DEFAULT_PRESETS.work],
   break: [...DEFAULT_PRESETS.break],
 });
-const activeMinutes = ref<number | null>(null);
 const newMinutes = ref<number>(25);
 const loaded = ref(false);
 
 // ===== Getters =====
 const currentMode = computed(() => timer.mode);
 const currentList = computed(() => presets.value[currentMode.value]);
+/**
+ * 高亮项直接跟随计时器当前时长（而不是只记点击时的值）：
+ * 完成番茄钟/切换工作休息/自动恢复预设后，高亮都能保持正确。
+ */
+const activeMinutes = computed<number | null>(() => {
+  const current = Math.round(timer.totalMs / 60000);
+  return currentList.value.some((p) => p.minutes === current) ? current : null;
+});
 
 // ===== Actions =====
 
@@ -123,11 +130,7 @@ async function persist(): Promise<void> {
 /** 选中预设，更新计时器时长 */
 function selectPreset(preset: Preset): void {
   if (timer.phase === "running") return;
-  activeMinutes.value = preset.minutes;
-  const ms = preset.minutes * 60 * 1000;
-  timer.totalMs = ms;
-  timer.remainingMs = ms;
-  timer.phase = "ready";
+  timer.setPresetTime(preset.minutes);
 }
 
 /** 添加预设 */
@@ -149,8 +152,7 @@ async function deletePreset(index: number): Promise<void> {
   const list = presets.value[currentMode.value];
   const removed = list[index];
   list.splice(index, 1);
-  if (activeMinutes.value === removed?.minutes) {
-    activeMinutes.value = null;
+  if (removed && Math.round(timer.totalMs / 60000) === removed.minutes) {
     // 删除正在使用的预设时重置 timer，避免计时器停留在已不存在的时长
     timer.reset();
   }
@@ -159,14 +161,7 @@ async function deletePreset(index: number): Promise<void> {
 
 onMounted(async () => {
   await load();
-  // 加载完成后自动选中匹配 timer.totalMs 的预设
-  const currentMinutes = Math.round(timer.totalMs / 60000);
-  const matched = presets.value[currentMode.value].find(
-    (p) => p.minutes === currentMinutes,
-  );
-  if (matched) {
-    activeMinutes.value = matched.minutes;
-  }
+  // 高亮由 activeMinutes computed 自动匹配 timer.totalMs，无需手动设置
 });
 </script>
 

@@ -99,6 +99,7 @@ describe("GardenMain.vue", () => {
     setActivePinia(createPinia());
     storeMocks.coins = 100;
     storeMocks.tip = "";
+    storeMocks.lastError = "";
     storeMocks.plantWheelMode = true;
     storeMocks.selectedSeed = null;
     storeMocks.seeds = { carrot: 5 };
@@ -417,6 +418,16 @@ describe("GardenMain.vue", () => {
     await plotStub.vm.$emit("unlock", 7);
     await wrapper.vm.$nextTick();
     expect(storeMocks.unlockPlot).toHaveBeenCalledWith(7);
+  });
+
+  it("解锁失败时应把后端错误显示到 tip（不能点了没反应）", async () => {
+    storeMocks.unlockPlot.mockResolvedValue(false);
+    storeMocks.lastError = "金币不足";
+    const wrapper = mountComponent();
+    const plotStub = wrapper.findComponent({ name: "GardenPlotStub" });
+    await plotStub.vm.$emit("unlock", 6);
+    await wrapper.vm.$nextTick();
+    expect(storeMocks.tip).toBe("金币不足");
   });
 
   it("canSignInToday=false 时签到按钮应有 .signed class", () => {

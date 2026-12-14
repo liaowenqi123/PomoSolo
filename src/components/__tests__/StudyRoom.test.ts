@@ -649,4 +649,21 @@ describe("StudyRoom.vue", () => {
     // 卸载时应调用 unlisten 清理两个监听
     expect(unlistenSpy).toHaveBeenCalledTimes(2);
   });
+
+  it("关闭弹窗再打开：恢复心跳与数据刷新定时器", async () => {
+    studyRoomApi.studyRoomCreate.mockResolvedValue({ id: "abcdefgh", name: "R" });
+    const wrapper = mountComponent(true);
+    await enterRoom(wrapper);
+    // 进入房间注册了 5s 心跳 + 15s 刷新
+    expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 5000);
+    expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 15000);
+    // 关闭弹窗：watcher 停掉定时器；重新打开必须恢复（仍在房间内）
+    await wrapper.setProps({ visible: false });
+    setIntervalSpy.mockClear();
+    await wrapper.setProps({ visible: true });
+    await flushPromises();
+    expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 5000);
+    expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 15000);
+    wrapper.unmount();
+  });
 });

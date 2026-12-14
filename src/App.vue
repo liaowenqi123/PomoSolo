@@ -45,6 +45,7 @@ import LoadingOverlay from "./components/LoadingOverlay.vue";
 import SpaceTravel from "./components/SpaceTravel.vue";
 import { showGardenWindow, enterMiniMode as enterMiniModeApi, exitMiniMode as exitMiniModeApi } from "./api/window";
 import { installWindowActivityPause } from "./utils/windowActivity";
+import { installTodayWatcher, todayKey } from "./utils/today";
 import { listen } from "@tauri-apps/api/event";
 import { useTimerStore, type TimerMode } from "./stores/timer";
 import { useSettingsStore } from "./stores/settings";
@@ -210,10 +211,13 @@ watch(
 
 // ===== 生命周期 =====
 let stopWindowActivityPause: (() => void) | null = null;
+let stopTodayWatcher: (() => void) | null = null;
 
 onMounted(async () => {
   // 失焦/最小化时暂停所有 CSS 动画（WebView2 否则会继续合成，持续吃 GPU）
   stopWindowActivityPause = installWindowActivityPause();
+  // 跨天/睡眠唤醒：刷新“今天”键，驱动今日统计与签到状态更新
+  stopTodayWatcher = installTodayWatcher();
   await Promise.all([settings.load(), stats.load(), garden.load()]);
   timer.todayCount = stats.todayCount;
   timer.totalMinutes = stats.totalMinutes;
@@ -229,16 +233,28 @@ onMounted(async () => {
     loading.value = false;
   }, 800);
 
-  // 监听迷你模式下任务栏关闭事件 → 退出迷你模式（仅在 Tauri 环境生效）
+  // 监听后端退出迷你模式（托盘恢复 / 迷你模式 Alt+F4 拦截）→ 前端同步显示主界面。
+  // 后端已执行窗口恢复，这里只需把 miniModeVisible 置假，不能再次调用 exitMiniModeApi
+  // （重复恢复位置/托盘可能覆盖状态）。
   void listen("exit-mini-mode-from-close", () => {
-    exitMiniMode();
+    miniModeVisible.value = false;
   }).catch(() => {});
 });
 
 onUnmounted(() => {
   stopWindowActivityPause?.();
   stopWindowActivityPause = null;
+  stopTodayWatcher?.();
+  stopTodayWatcher = null;
   window.removeEventListener("keydown", handleKeydown);
+});
+
+// 跨天：归零今日计数并刷新主窗口显示（统计页/侧边栏），同时让菜园签到状态重算
+watch(todayKey, async () => {
+  await stats.syncToday();
+  timer.todayCount = stats.todayCount;
+  timer.totalMinutes = stats.totalMinutes;
+  void garden.checkState().catch(() => {});
 });
 
 // ===== 完成事件 → 记录统计 + 菜园连击（v3 隔离架构：完成信号 garden_record_focus(true)）=====
@@ -253,6 +269,21 @@ watch(
       void garden.addFocus(minutes);
       // v3：work 番茄钟完成 → 连击+1、救活枯萎、恢复微黄（菜园子内部自己消化）
       void garden.recordFocus(true);
+    }
+  },
+);
+
+// ===== 正向计时结束（重置/切走）→ 满 1 分钟写入统计 =====
+watch(
+  () => timer.stopwatchDoneId,
+  async (id, prevId) => {
+    if (id > prevId) {
+      const minutes = timer.lastStopwatchMinutes;
+      await stats.recordSession(minutes, note.value || "正向计时");
+      timer.todayCount = stats.todayCount;
+      timer.totalMinutes = stats.totalMinutes;
+      // 正向计时也累计专注时长（菜园子成就），但不触动连击/惩罚体系
+      void garden.addFocus(minutes);
     }
   },
 );
@@ -296,6 +327,8 @@ const focusModeEnabled = ref(false);
 
 /** 本次专注模式会话起始时的完成信号（用于判断本会话是否完成过番茄钟） */
 const focusSessionBaseId = ref(0);
+/** 本次专注会话中是否有任意计时项自然完成（工作或休息；用于“承诺已兑现”） */
+const focusSessionDone = ref(false);
 
 /** 惩罚结果弹窗 */
 const showPunishmentResult = ref(false);
@@ -323,19 +356,44 @@ function startGrowTimer(): void {
 
 /** 专注模式联动：前台检测启停 + 每分钟菜园成长 */
 watch(
-  () => [focusModeEnabled.value, timer.phase, timer.mode] as const,
-  ([enabled, phase, mode]) => {
+  () => [focusModeEnabled.value, timer.phase, timer.mode, timer.appMode] as const,
+  ([enabled, phase, mode, appMode]) => {
+    const active = enabled && appMode !== "stopwatch";
     // 前台检测：专注模式 + running + work 模式才检测
-    if (enabled && phase === "running" && mode === "work") {
+    if (active && phase === "running" && mode === "work") {
       void foregroundStart().catch((e) => console.warn("[foreground] start failed:", e));
     } else {
       void foregroundStop().catch((e) => console.warn("[foreground] stop failed:", e));
     }
     // 菜园成长：专注模式 + running 期间每分钟成长（work/break 都成长，与旧版一致）
-    if (enabled && phase === "running") {
+    if (active && phase === "running") {
       startGrowTimer();
     } else {
       stopGrowTimer();
+    }
+  },
+);
+
+// 进入正向计时时，专注模式没有“完成番茄钟”的语义，且正向模式隐藏专注开关；
+// 必须主动退出专注模式，否则会残留成不可暂停/不可关闭的“专注中”状态。
+watch(
+  () => timer.appMode,
+  (mode, prevMode) => {
+    if (mode === "stopwatch" && prevMode !== "stopwatch" && focusModeEnabled.value) {
+      focusModeEnabled.value = false;
+      focusSessionDone.value = false;
+      stopGrowTimer();
+      void foregroundStop().catch(() => {});
+    }
+  },
+);
+
+// 专注会话内任意计时项自然完成 → 标记承诺已兑现（含休息与计划项）
+watch(
+  () => timer.sessionCompletionId,
+  (id, prevId) => {
+    if (id > prevId && focusModeEnabled.value && timer.appMode !== "stopwatch") {
+      focusSessionDone.value = true;
     }
   },
 );
@@ -365,6 +423,7 @@ async function runPunishment(): Promise<void> {
   timer.reset();
   // 关闭专注模式
   focusModeEnabled.value = false;
+  focusSessionDone.value = false;
 }
 
 /**
@@ -377,6 +436,7 @@ async function onFocusModeToggle(active: boolean): Promise<void> {
   if (active) {
     focusModeEnabled.value = true;
     focusSessionBaseId.value = timer.completionId;
+    focusSessionDone.value = false;
     if (timer.phase === "running") {
       startGrowTimer();
       if (timer.mode === "work") {
@@ -386,9 +446,10 @@ async function onFocusModeToggle(active: boolean): Promise<void> {
     return;
   }
   // 手动关闭
-  if (timer.completionId > focusSessionBaseId.value) {
+  if (focusSessionDone.value || timer.completionId > focusSessionBaseId.value) {
     // 本会话已完成过番茄钟（专注承诺已兑现）→ 仅关闭开关，不惩罚
     focusModeEnabled.value = false;
+    focusSessionDone.value = false;
     stopGrowTimer();
     void foregroundStop().catch(() => {});
     return;
@@ -403,13 +464,23 @@ function onToggleClick(): void {
     startPlan();
     return;
   }
-  if (focusModeEnabled.value && timer.phase === "running") return;
+  if (focusModeEnabled.value && timer.phase === "running" && timer.appMode !== "stopwatch") return;
   timer.toggle();
 }
 
 /** 重置按钮：专注模式运行中重置 = 中断专注 → 惩罚；计划模式运行中重置 = 停止整个计划 */
 function onResetClick(): void {
-  if (focusModeEnabled.value && timer.phase === "running") {
+  // 正向计时：重置即结束本次计时（timer.reset 会触发统计信号），不走惩罚/连击逻辑
+  if (timer.appMode === "stopwatch") {
+    timer.reset();
+    return;
+  }
+  // 计划项完成的 1s 间隙（phase=ready 但 planRunning=true）同样属于计划运行中
+  const planGap = timer.appMode === "plan" && planRunning.value && timer.phase === "ready";
+  if (
+    focusModeEnabled.value &&
+    (timer.phase === "running" || planGap)
+  ) {
     void runPunishment();
     return;
   }
@@ -481,6 +552,12 @@ function onGardenClick() {
 
 // ===== AI 计划应用 =====
 function onApplyAiPlan(plan: AiPlanItem[]): void {
+  // 运行中/暂停中应用新计划：先停止当前计时与旧计划，避免 setAppMode 在 running
+  // 时早退（用户以为已应用但界面还停在旧倒计时/旧计划索引）。
+  stopPlan();
+  if (timer.phase === "running" || timer.phase === "paused") {
+    timer.reset();
+  }
   // 将 AI 返回的计划写入 planList
   planList.value = plan.map((item) => ({
     id: planIdCounter++,
@@ -694,7 +771,7 @@ watch(
       <ForegroundWarning
         ref="fgWarningRef"
         :visible="showForegroundWarning"
-        :active="focusModeEnabled && timer.phase === 'running'"
+        :active="focusModeEnabled && timer.phase === 'running' && timer.appMode !== 'stopwatch'"
         @update:visible="showForegroundWarning = $event"
         @punishment="onPunishment"
         @not-entertainment="onNotEntertainment"

@@ -9,6 +9,7 @@ const dataApi = vi.hoisted(() => ({
 vi.mock("@/api/data", () => dataApi);
 
 import { useStatsStore, DEFAULT_STATS } from "../stats";
+import { refreshToday } from "@/utils/today";
 
 describe("useStatsStore", () => {
   beforeEach(() => {
@@ -206,5 +207,33 @@ describe("useStatsStore", () => {
     expect(payload.other).toBe(1);
     expect(payload).toHaveProperty("todayCount");
     expect(payload).toHaveProperty("statisticsHistory");
+  });
+
+  it("跨天后 todayKey 刷新：今日分钟/近 7 天切换，syncToday 归零今日计数", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(2026, 11, 15, 12, 0, 0));
+      refreshToday();
+      const s = useStatsStore();
+      await s.recordSession(25);
+      expect(s.todayCount).toBe(1);
+      expect(s.todayMinutes).toBe(25);
+      expect(s.last7Days[6].minutes).toBe(25);
+
+      // 跨到第二天
+      vi.setSystemTime(new Date(2026, 11, 16, 8, 0, 0));
+      refreshToday();
+      await s.syncToday();
+
+      expect(s.todayCount).toBe(0);
+      expect(s.stats.date).toBe(new Date(2026, 11, 16).toDateString());
+      // 昨天的记录仍在历史里，但不再计入“今日”
+      expect(s.todayMinutes).toBe(0);
+      expect(s.last7Days[6].date).toBe(new Date(2026, 11, 16).toDateString());
+      expect(s.last7Days[6].minutes).toBe(0);
+      expect(s.last7Days[5].minutes).toBe(25);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

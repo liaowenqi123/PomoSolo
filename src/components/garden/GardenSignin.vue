@@ -13,6 +13,7 @@ import {
   WEEKLY_REWARDS,
   CONTINUOUS_REWARDS,
 } from "@/stores/garden";
+import { todayKey } from "@/utils/today";
 
 const store = useGardenStore();
 
@@ -44,7 +45,8 @@ const continuousDays = computed(() => signInData.value?.continuousDays ?? 0);
 const totalDays = computed(() => signInData.value?.totalDays ?? 0);
 const weekRecords = computed(() => signInData.value?.weekRecords ?? [false, false, false, false, false, false, false]);
 
-const today = new Date().getDay();
+// 响应式“今天”：菜园子窗口常驻跨过 00:00 后，星期标签与今日奖励自动切换
+const today = computed(() => new Date(todayKey.value).getDay());
 
 const weekLabels = ["日", "一", "二", "三", "四", "五", "六"];
 
@@ -53,7 +55,7 @@ const weekDots = computed(() => {
   const result: { label: string; signed: boolean; isToday: boolean }[] = [];
   for (let idx = 0; idx < 7; idx++) {
     const offset = idx - 6; // -6 ... 0
-    const weekday = (((today + offset) % 7) + 7) % 7;
+    const weekday = (((today.value + offset) % 7) + 7) % 7;
     result.push({
       label: weekLabels[weekday],
       signed: weekRecords.value[idx] ?? false,
@@ -79,7 +81,7 @@ const todayRewards = computed(() => {
   rewards.push({ icon: "💰", text: `金币 x${DAILY_REWARD.coins}` });
 
   // 每周特殊奖励
-  const weeklyReward = WEEKLY_REWARDS[today];
+  const weeklyReward = WEEKLY_REWARDS[today.value];
   if (weeklyReward) {
     if (weeklyReward.randomSeed) {
       rewards.push({ icon: "🎁", text: "随机种子礼包 x1", extra: true });

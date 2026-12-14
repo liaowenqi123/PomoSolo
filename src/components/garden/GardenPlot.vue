@@ -199,7 +199,8 @@ function canUnlock(index: number): boolean {
 <style scoped>
 .garden-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  /* minmax(0, 1fr)：列宽不被作物的 SVG 最小内容宽度撑开，否则第三列会被挤出 400px 窗口 */
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
   padding: 12px;
   max-width: 400px;
@@ -211,6 +212,7 @@ function canUnlock(index: number): boolean {
 }
 
 .garden-plot {
+  min-width: 0;
   aspect-ratio: 1;
   border-radius: 10px;
   display: flex;

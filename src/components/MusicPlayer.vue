@@ -632,6 +632,12 @@ function finishCtxAction() {
 
 /** ▶ 播放：只作用于右键点击的那一行（预览） */
 function ctxPlay(song: string) {
+  // 同步听歌听众：播放由 DJ 控制，右键"播放"与行点击一致必须禁用
+  // （之前漏守卫，听众可从右键菜单切走本机播放，与 DJ 脱节）
+  if (controlsDisabled.value) {
+    finishCtxAction();
+    return;
+  }
   finishCtxAction();
   if (song !== store.trackName) void store.playSong(song);
 }
@@ -710,8 +716,23 @@ function ctxDelete() {
   finishCtxAction();
   confirmDeleteSelection.value = false;
   void (async () => {
-    for (const s of songs) await store.deleteSong(s);
-    showToast(`已删除 ${songs.length} 首`);
+    let deleted = 0;
+    let failed = 0;
+    let skippedCurrent = 0;
+    for (const s of songs) {
+      // Rust 拒绝删除当前已加载曲目（无法删除当前已加载的歌曲）：前端先跳过并如实提示
+      if (s === store.trackName) {
+        skippedCurrent += 1;
+        continue;
+      }
+      const ok = await store.deleteSong(s);
+      if (ok) deleted += 1;
+      else failed += 1;
+    }
+    const parts = [`已删除 ${deleted} 首`];
+    if (skippedCurrent > 0) parts.push(`${skippedCurrent} 首正在播放未删除`);
+    if (failed > 0) parts.push(`${failed} 首删除失败`);
+    showToast(parts.join("，"));
   })();
 }
 
@@ -922,6 +943,13 @@ function handleGlobalPointerDown(e: MouseEvent) {
   const target = e.target as HTMLElement;
 
   /*
+   * 标签弹窗是独立最上层弹层（渲染在 .music-player 根下、不在 .music-playlist 内）：
+   * 打开期间点弹窗内部（选标签/输入）不得被当成"面板外部按下"而关掉底层音乐库；
+   * 点遮罩则由弹窗自己的 click 处理关闭弹窗，底层库保持原样。
+   */
+  if (tagModalVisible.value) return;
+
+  /*
    * 右键菜单在 body 下（Teleport），不在 .music-playlist 内。
    * 必须先处理它：在菜单内按下时**直接返回**，否则下面"面板外按下即关"的
    * 判断会把整个展开的音乐库一起关掉（用户实测：点右键多选菜单，列表消失）。
@@ -950,6 +978,9 @@ function handleGlobalPointerDown(e: MouseEvent) {
 /** Esc 关闭弹层（第二种零瞄准退出方式） */
 function handleGlobalKeydown(e: KeyboardEvent) {
   if (e.key !== "Escape") return;
+  // 标签弹窗打开时 Esc 只关弹窗（弹窗自己在 document 捕获阶段处理并停止冒泡）；
+  // 这里再兜一层，避免底层音乐库被同一按键误收起/关闭。
+  if (tagModalVisible.value) return;
   if (ctxMenu.value.visible) { closeCtxMenu(); return; }
   if (isPlaylistOpen.value) {
     // 全屏时先收回紧凑模式；再按一次才关闭 —— 与「← 返回」语义一致
@@ -1023,7 +1054,7 @@ if (typeof document !== "undefined") {
           </span>
 
           <!-- 音量（本地输出，非 DJ 也可调整） -->
-          <div class="music-volume">
+          <div v-if="settings.settings.showVolumeBtn" class="music-volume">
             <button
               class="music-btn"
               :title="`音量 ${Math.round(store.volume * 100)}%`"
@@ -1043,7 +1074,7 @@ if (typeof document !== "undefined") {
           </div>
 
           <!-- 设备 -->
-          <div class="music-device">
+          <div v-if="settings.settings.showDeviceBtn" class="music-device">
             <button class="music-btn" title="输出设备" @click="toggleDeviceList">🎧</button>
             <div v-show="isDeviceOpen" class="music-device__list app-scroll">
               <div class="music-device__warning">⚠️ 除非你真的知道你在做什么，请不要更改此设置</div>
@@ -1121,6 +1152,7 @@ if (typeof document !== "undefined") {
             ⏭
           </button>
           <button
+            v-if="settings.settings.showShuffleBtn"
             class="music-btn music-btn--mode"
             :class="{ active: store.playMode !== 'order' }"
             :disabled="controlsDisabled"
@@ -1522,7 +1554,7 @@ if (typeof document !== "undefined") {
         <div v-if="store.selection.size > 1" class="music-playlist__ctxmenu-hint">
           已选 {{ store.selection.size }} 首 · 操作作用于全部选中项
         </div>
-        <button @click="ctxPlay(ctxMenu.song)">▶ 播放</button>
+        <button :disabled="controlsDisabled" @click="ctxPlay(ctxMenu.song)">▶ 播放</button>
         <button @click="ctxAdd()">🎵 添加到播放列表</button>
         <button @click="ctxMenuMoveOpen = !ctxMenuMoveOpen">📁 移动到目录…</button>
         <div v-if="ctxMenuMoveOpen" class="music-playlist__ctxmenu-sub app-scroll app-scroll--compact">
@@ -1842,19 +1874,21 @@ if (typeof document !== "undefined") {
 }
 
 /*
- * 小按钮（榜单/模式）：20x20 圆形，参照原版 .music-btn-small
+ * 小按钮（榜单/模式）：24x24 圆形（与基础 .music-btn 一致）
  *
  * ⚠️ `.music-playlist-btn` **不在**这一组里（这里是它原来的位置）：
  *   它是音乐库的唯一入口，20×20 低于桌面指针目标下限（WCAG 2.5.8 = 24px）；
  *   而且信息行里的邻居（🔊 音量、🎧 设备）用的都是基础 .music-btn = 24px，
  *   它是那一行**唯一** 20px 的按钮 —— 本来就是一处不一致。
  *   故单独让 📋 回到 24px，既达标又让信息行三个按钮对齐。
+ * 2026-12 热区审计：控制行的榜单/模式同样从 20→24，达标且字号与基础按钮一致；
+ *   两者绝对定位在控制行左右两端，中间 32px 组不受影响（控制行 gap 12px）。
  */
 .music-btn--small,
 .music-btn--mode {
-  width: 20px;
-  height: 20px;
-  font-size: 10px;
+  width: 24px;
+  height: 24px;
+  font-size: 12px;
   color: rgba(255, 255, 255, 0.6);
   background: rgba(255, 255, 255, 0.1);
 }
