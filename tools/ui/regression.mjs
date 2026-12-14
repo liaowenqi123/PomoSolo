@@ -253,6 +253,32 @@ async function main() {
     return "无 9999x 临时层级";
   });
 
+  await check("侧边栏/播放器收起把手点击热区 ≥24px（视觉细条保持原样）", async () => {
+    const sizes = await page.evaluate(() => {
+      const rect = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { w: Math.round(r.width), h: Math.round(r.height) };
+      };
+      return {
+        sidebar: rect(".sidebar-collapse-btn"),
+        music: rect(".music-collapse-btn"),
+      };
+    });
+    assert(sizes.sidebar, "找不到 .sidebar-collapse-btn");
+    assert(sizes.music, "找不到 .music-collapse-btn");
+    assert(
+      sizes.sidebar.w >= 24 && sizes.sidebar.h >= 24,
+      `侧边栏收起热区 ${sizes.sidebar.w}×${sizes.sidebar.h}，期望两边 ≥24`,
+    );
+    assert(
+      sizes.music.w >= 24 && sizes.music.h >= 24,
+      `播放器收起热区 ${sizes.music.w}×${sizes.music.h}，期望两边 ≥24`,
+    );
+    return `侧边栏 ${sizes.sidebar.w}×${sizes.sidebar.h} / 播放器 ${sizes.music.w}×${sizes.music.h}`;
+  });
+
   await check("菜园子 3 列网格不被作物内容撑出 400px 窗口", async () => {
     const garden = await browser.newPage({
       viewport: { width: 400, height: 520, deviceScaleFactor: 1 },

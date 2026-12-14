@@ -25,7 +25,7 @@
 **验证**：
 - `npm test`：67 文件 1319 例全过（新增 timer / App / Modal / ForegroundWarning / today / stats / GardenMain 等回归）；
 - `npx vue-tsc --noEmit`、`npm run pwa:build` 通过；
-- `npm run ui:check`、`npm run ui:test`（12/12，含菜园子网格断言）；
+- `npm run ui:check`、`npm run ui:test`（13/13，含菜园子网格与收起把手热区断言）；
 - `npm run ui:shot -- --recipe desktop-garden`：三列等宽、无右溢；`ui:drive --recipe desktop-quick` 真实窗口 5 步点击全部生效。
 
 ---
@@ -92,12 +92,12 @@
 ### 41. 工程/UI 取证小修（主部门）
 
 - 新增 `public/favicon.ico`（从应用图标复制），修复 `index.html` / `garden.html` 引用 `/favicon.ico` 但文件不存在导致的 404，UI 审计不再每张图报 1 个 error；
-- `tools/ui/regression.mjs` 新增菜园子 3 列网格断言（见第 37 条），`ui:test` 12 项全过；
+- `tools/ui/regression.mjs` 新增菜园子 3 列网格断言（见第 37 条）与收起把手 ≥24px 热区断言，`ui:test` 13 项全过；
 - 收起把手热区：`SidebarCollapse`（8×50 → 透明 24×60）与 `MusicPlayer` 顶部收起条（60×8 → 透明 76×24，向上伸出 15px 不挡内容）保持视觉细条不变；真实窗口热区审计 0 条；
 - 清理 `build/test-.tex` / `build/test-/` 等误留的 LaTeX 测试产物；测试/真机运行后还原被迁移写入的 `music-player/music/tags.json`、`src/pwa/public/music-manifest.json` 等生成文件；
 - 文档同步：`docs/FEATURES.md`、`docs/modules/sidebar-and-modes.md`、`docs/modules/music-player.md`、`docs/SECURITY.md`、`docs/AUTO_UPDATE_DESIGN.md`、`src-tauri/README.md`、`tools/ui/README.md`。
 
-**验证**：`npm test`（67 文件 1319 例）、`cargo test --lib`（366 passed / 1 ignored）、`npx vue-tsc --noEmit`、`npm run ui:check`、`npm run ui:test`（12/12）、`npm run pwa:build`、`npm run ui:drive -- --recipe desktop-quick` 均通过；`docs:check` / `versions:check` 见提交前最终验证。
+**验证**：`npm test`（67 文件 1319 例）、`cargo test --lib`（366 passed / 1 ignored）、`npx vue-tsc --noEmit`、`npm run ui:check`、`npm run ui:test`（13/13）、`npm run pwa:build`、`npm run ui:drive -- --recipe desktop-quick` 均通过；`docs:check` / `versions:check` 见提交前最终验证。
 
 ---
 

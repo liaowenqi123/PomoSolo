@@ -29,7 +29,7 @@
 | **Tauri 真窗口截图** | `npm run ui:desktop` | 截**真实 Tauri 进程**的窗口（真 WebView2 + 真 Rust 后端） | 确认"浏览器里的效果"与真机一致 |
 | **Tauri 真窗口驱动** | `npm run ui:drive -- --recipe desktop-quick` | **用代码点击真实窗口**并校验点击真的生效 | 端到端功能核对、真实热区审计 |
 | **Android** | `npm run ui:android` | 手机/模拟器画面 + UI 层级审计 | 安卓端（独立仓库）改完核对 |
-| **UI 回归** | `npm run ui:test` | 无头 Edge 断言：滚动条兜底、z-index 契约、右键/关闭、菜园子 3 列网格不溢出 | **发布前必跑**；已接入 CI |
+| **UI 回归** | `npm run ui:test` | 无头 Edge 断言：滚动条兜底、z-index 契约、右键/关闭、收起把手热区 ≥24px、菜园子 3 列网格不溢出 | **发布前必跑**；已接入 CI |
 | **UI 静态约定** | `npm run ui:check` | 滚动条唯一来源 / z-index magic number / Modal 契约 | 改 CSS 后先跑，秒级 |
 | **CSS 使用率报告** | `npm run ui:styles` | CDP 统计主要界面状态下命中的 CSS 规则，列出未命中选择器 | 排查死样式；**状态相关，不作门禁** |
 
