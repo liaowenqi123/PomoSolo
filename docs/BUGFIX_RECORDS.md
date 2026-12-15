@@ -154,6 +154,21 @@
 
 ---
 
+### 44. v4.8.1 发布物补全（.sig 资产 / 服务器 notes）（主部门）
+
+**来源**：v4.8.1 由独立无上下文 evaluator 复核（报告 `temp-debug/evaluation-report.md`，不入库）时发现两个发布卫生问题：
+1. GitHub Release 缺 `PomoSolo_4.8.1_x64-setup.exe.sig` 资产（v4.8.0 有）；sig 已上传服务器且 latest.json 内嵌 signature，自动更新不受影响，但发布页不完整。
+2. 服务器版 `latest.json` 的 `notes` 只取 build job 的 `git log -1`（提交标题），不是完整 tag 说明；默认 GitHub 源用户不受影响，选择服务器源的用户会看到“chore: vX.Y.Z 发布准备”。
+
+**修复**：
+- `.github/workflows/ci.yml` release job 的 `files:` 增加 `installer/*.exe.sig`；已对已发布的 v4.8.1 手动补传 `.sig` 资产。
+- 服务器上传步骤改为用 GitHub API 读取 annotated tag message 作为 `notes`（lightweight tag 回退 commit message），与 GitHub Release body 一致；需在步骤 env 设置 `GH_TOKEN`。
+- 已手动把服务器 `updates/latest.json` 的 notes 替换为完整 tag 说明，并同步 `latest-beta.json`；旧文件备份为 `latest*.json.bak-notes-20261215`。
+
+**验证**：v4.8.1 Release assets 现为 exe + `.exe.sig` + latest.json；服务器 latest/latest-beta 均为 4.8.1、notes 完整、signature 420B 且与 exe 验签通过；CI 后续 tag 发布将自动带 sig 与完整说明。
+
+---
+
 ## 2026-12-07
 
 ### 36. 桌面端启动空闲 GPU 13%：隐藏菜园子窗口的 WebView2 持续合成（主部门）

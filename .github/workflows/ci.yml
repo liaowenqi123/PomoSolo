@@ -178,6 +178,7 @@ jobs:
           SERVER_HOST: ${{ secrets.SERVER_HOST }}
           SERVER_USER: ${{ secrets.SERVER_USER }}
           SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = "Stop"
           $version = $env:GITHUB_REF_NAME.TrimStart('v')
@@ -188,7 +189,18 @@ jobs:
           if (-not (Test-Path $sig)) { throw "missing $sig" }
           $basename = [System.IO.Path]::GetFileName($exe)
           $signature = (Get-Content $sig -Raw).Trim()
-          $notes = ((git log -1 --pretty=%B 2>$null | Out-String).Trim())
+          # 与 GitHub Release 一致：优先取 annotated tag 说明，避免服务器源用户只看到
+          # "chore: vX.Y.Z 发布准备" 这类提交标题；shallow checkout 用 GitHub API 可靠。
+          $tag = $env:GITHUB_REF_NAME
+          $tagSha = gh api "repos/$env:GITHUB_REPOSITORY/git/refs/tags/$tag" --jq ".object.sha"
+          $tagType = gh api "repos/$env:GITHUB_REPOSITORY/git/refs/tags/$tag" --jq ".object.type"
+          if ($tagType -eq "tag") {
+            $notes = gh api "repos/$env:GITHUB_REPOSITORY/git/tags/$tagSha" --jq ".message"
+          } else {
+            $notes = gh api "repos/$env:GITHUB_REPOSITORY/git/commits/$tagSha" --jq ".commit.message"
+          }
+          if (-not $notes) { $notes = ((git log -1 --pretty=%B 2>$null | Out-String).Trim()) }
+          if (-not $notes) { $notes = "PomoSolo $version" }
           $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
           $latest = [ordered]@{
             version = $version
@@ -279,6 +291,7 @@ jobs:
         with:
           files: |
             installer/*.exe
+            installer/*.exe.sig
             latest.json
           body_path: release.md
           draft: false
