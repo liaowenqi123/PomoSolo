@@ -195,9 +195,9 @@ jobs:
           $tagSha = gh api "repos/$env:GITHUB_REPOSITORY/git/refs/tags/$tag" --jq ".object.sha"
           $tagType = gh api "repos/$env:GITHUB_REPOSITORY/git/refs/tags/$tag" --jq ".object.type"
           if ($tagType -eq "tag") {
-            $notes = gh api "repos/$env:GITHUB_REPOSITORY/git/tags/$tagSha" --jq ".message"
+            $notes = (gh api "repos/$env:GITHUB_REPOSITORY/git/tags/$tagSha" --jq ".message" | Out-String).Trim()
           } else {
-            $notes = gh api "repos/$env:GITHUB_REPOSITORY/git/commits/$tagSha" --jq ".commit.message"
+            $notes = (gh api "repos/$env:GITHUB_REPOSITORY/git/commits/$tagSha" --jq ".commit.message" | Out-String).Trim()
           }
           if (-not $notes) { $notes = ((git log -1 --pretty=%B 2>$null | Out-String).Trim()) }
           if (-not $notes) { $notes = "PomoSolo $version" }
