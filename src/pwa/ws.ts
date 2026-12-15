@@ -11,13 +11,21 @@
  * modules/ws.rs 转发行为一致），复用的 StudyRoom.vue / music store 就能零改动消费；
  * 断线时 emit "ws-disconnected" 触发复用的自动重连逻辑。
  *
+ * 重连策略（2026-12 修复）：
+ * - 4001（同账号异地登录被踢）：不自动重连（避免双端互踢死循环）；
+ * - 1008（鉴权被拒，如 access token 过期/无效）：先尝试刷新 token，成功才重连；
+ *   未登录/refresh 被拒/刷新失败都停止自动重连（旧实现任何非 4001 关闭都无限重连）；
+ * - 其它关闭（1006 网络断等）：刷新 token 后按退避重连；但未登录或 refresh 被拒时停止；
+ * - 未登录（无 access/refresh token）时 ensureConnected 直接报错，不建立连接、不重连；
+ * - 连接超时会关闭半开 socket，避免旧连接稍后上线与新连接互踢。
+ *
  * 部门：PWA部门 —— 2026-08 PWA 第一版
  */
 
 import { API_ORIGIN } from "./config";
-import { getAccessToken } from "./storage";
+import { getAccessToken, loadAuth } from "./storage";
 import { emit as busEmit } from "./eventBus";
-import { refreshAccessToken } from "./http";
+import { refreshAccessTokenDetailed } from "./http";
 
 interface Pending {
   resolve: (v: Record<string, unknown>) => void;
@@ -32,6 +40,8 @@ let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let attempt = 0;
 let idCounter = 1;
 const pending = new Map<number, Pending>();
+/** 进行中 connect() 的失败回调（disconnect 时立即结算，避免调用方挂到超时） */
+let connectingReject: ((e: Error) => void) | null = null;
 
 const HEARTBEAT_MS = 10_000;
 const REQUEST_TIMEOUT_MS = 8_000;
@@ -75,16 +85,27 @@ export function isConnected(): boolean {
   return ws !== null && ws.readyState === WebSocket.OPEN;
 }
 
-/** 手动断开（登出时调用，不再自动重连） */
+/**
+ * 手动断开（登出/未登录时调用，不再自动重连）。
+ * 会清掉重连/心跳定时器、关闭连接、结算挂起请求与进行中的 connect()。
+ */
 export function disconnect(): void {
   manualClosed = true;
   clearTimers();
-  if (ws) {
-    ws.onclose = null;
-    ws.close();
-    ws = null;
+  attempt = 0;
+  const socket = ws;
+  ws = null;
+  if (socket) {
+    try {
+      socket.close();
+    } catch {
+      /* 忽略 */
+    }
   }
   settleAll(new Error("WebSocket 已手动断开"));
+  const reject = connectingReject;
+  connectingReject = null;
+  reject?.(new Error("WebSocket 已手动断开"));
 }
 
 /** 进行中的连接尝试（串行化：避免并发 ensureConnected 建出多条连接，
@@ -101,26 +122,67 @@ export async function ensureConnected(timeoutMs = 10_000): Promise<void> {
   return connectingPromise;
 }
 
-/** 实际建立连接（单次尝试） */
-function connect(timeoutMs: number): Promise<void> {
+/**
+ * 实际建立连接（单次尝试）。
+ * 未登录（无 access/refresh token）直接失败，不创建 socket、不触发自动重连。
+ */
+async function connect(timeoutMs: number): Promise<void> {
+  const auth = loadAuth();
+  if (!auth.accessToken && !auth.refreshToken) {
+    throw new Error("未登录，无法建立 WebSocket 连接");
+  }
   manualClosed = false;
+  // access token 缺失但 refresh token 仍在（如刚过期）：先刷新再建连
+  if (!auth.accessToken) {
+    const result = await refreshAccessTokenDetailed();
+    if (manualClosed) throw new Error("WebSocket 已手动断开");
+    if (result === "invalid" || result === "none") {
+      busEmit("pwa-auth-invalid", { reason: "refresh-failed" });
+      throw new Error("登录已失效，请重新登录");
+    }
+    if (result !== "ok") throw new Error("登录状态刷新失败，请稍后重试");
+  }
+
   return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error("WebSocket 连接超时"));
-    }, timeoutMs);
-    const url = buildUrl();
+    let settled = false;
     let socket: WebSocket;
+    const timer = setTimeout(() => {
+      // 超时：关闭半开连接并摘除引用，避免它稍后打开与新连接并存（服务器单连接 → 互踢）
+      if (!settled) {
+        settled = true;
+        reject(new Error("WebSocket 连接超时"));
+      }
+      if (ws === socket) ws = null;
+      try {
+        socket?.close();
+      } catch {
+        /* 忽略 */
+      }
+    }, timeoutMs);
+    const finishReject = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const rejectConnect = (err: Error): void => {
+      clearTimeout(timer);
+      finishReject(err);
+    };
+    const url = buildUrl();
     try {
       socket = new WebSocket(url);
     } catch (e) {
       clearTimeout(timer);
-      reject(e as Error);
+      finishReject(e as Error);
       return;
     }
     ws = socket;
+    connectingReject = rejectConnect;
 
     socket.onopen = () => {
       clearTimeout(timer);
+      settled = true;
+      if (connectingReject === rejectConnect) connectingReject = null;
       attempt = 0;
       startHeartbeat();
       resolve();
@@ -131,18 +193,46 @@ function connect(timeoutMs: number): Promise<void> {
     socket.onclose = (ev) => {
       clearTimeout(timer);
       if (ws === socket) ws = null;
+      if (connectingReject === rejectConnect) connectingReject = null;
+      const wasManual = manualClosed;
       settleAll(new Error("WebSocket 连接断开"));
       console.warn("[PWA] WS 关闭 code:", ev.code, "reason:", ev.reason || "");
-      // 关闭码 4001 = 服务器"同一账号异地登录被踢"（与服务器约定的专用码）：
-      // 停止自动重连，避免"双端互踢 + 重连"死循环。
-      // 其余任何关闭（1006 网络断/超时、4000-4999 其他策略、1000 正常关）都走自动重连。
+      // 关闭码 4001 = 服务器"同一账号异地登录被踢"（与服务器约定的专用码）；
+      // 1008 = 服务器鉴权失败（access token 过期/无效等策略拒绝）。
       const kicked = ev.code === 4001;
-      busEmit("ws-disconnected", kicked ? { kicked: true } : {});
-      if (!manualClosed && !kicked) {
-        // 重连前先刷新 access token：access token 15 分钟过期后重连会鉴权失败被服务器关闭
-        void refreshAccessToken().finally(() => scheduleReconnect());
+      const authClose = ev.code === 1008;
+      if (!wasManual) {
+        if (kicked) busEmit("ws-disconnected", { kicked: true });
+        else if (authClose) busEmit("ws-disconnected", { authFailed: true });
+        else busEmit("ws-disconnected", {});
       }
-      reject(new Error("WebSocket 连接关闭"));
+      finishReject(new Error("WebSocket 连接关闭"));
+      // 手动断开/被踢：不重连
+      if (wasManual || kicked) return;
+
+      // 重连前先刷新 access token：access token 15 分钟过期后重连会鉴权失败被服务器关闭
+      void (async () => {
+        const result = await refreshAccessTokenDetailed();
+        if (manualClosed) return;
+        if (authClose) {
+          // 服务器明确 1008（鉴权被拒）：只有刷新成功才重连；
+          // 未登录 / refresh 被拒 / 刷新失败都停止自动重连，避免 1→15s 无限重连。
+          if (result === "ok") {
+            scheduleReconnect();
+            return;
+          }
+          if (result === "invalid") busEmit("pwa-auth-invalid", { reason: "refresh-failed" });
+          return;
+        }
+        if (result === "none") return; // 未登录：没有重连必要
+        if (result === "invalid") {
+          // refresh token 已被服务器拒绝（http.ts 已清本地凭据）→ 停止重连并通知 UI 退出登录态
+          busEmit("pwa-auth-invalid", { reason: "refresh-failed" });
+          return;
+        }
+        // ok，或 error（网络/5xx 瞬时失败）：保留登录态，退避后重连
+        scheduleReconnect();
+      })();
     };
     socket.onmessage = (ev) => {
       let msg: Record<string, unknown>;
@@ -174,6 +264,7 @@ function connect(timeoutMs: number): Promise<void> {
 }
 
 function scheduleReconnect(): void {
+  if (manualClosed) return;
   if (reconnectTimer) return;
   const delay = Math.min(15_000, 1_000 * 2 ** attempt);
   attempt += 1;

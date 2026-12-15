@@ -17,6 +17,7 @@
 
 import { emit as busEmit } from "../eventBus";
 import type { ManifestSong } from "./types";
+import { normalizeManifestSongTag } from "./manifest";
 import { songUrl } from "./sources";
 import { idbGetBlob } from "./idb";
 import { rememberSong, forgetSong } from "./library";
@@ -39,8 +40,16 @@ class BrowserAudioEngine {
   private songInfo = new Map<string, ManifestSong>();
   /** 播放列表（歌名顺序） */
   private order: string[] = [];
-  /** 当前播放下标 */
+  /** 当前播放下标（全库 order 下标；与桌面端 current_song_index 语义一致） */
   private index = -1;
+  /**
+   * 播放集合（active queue，与桌面端 audio_player.rs 的 active_list 对齐）：
+   * - null：未启用 → 全库播放；
+   * - 非空数组：只在该集合内切歌（去重保序）；
+   * - 空数组：已清空 → 自动播完停止自动切歌，手动上一首/下一首回落全库。
+   * 与桌面端一样只存在于内存，刷新后回到全库。
+   */
+  private activeList: string[] | null = null;
   private mode: PlayMode = "shuffle";
   private autoNextEnabled = true;
   /** P2P/本地收到的歌曲 object URL（IDB blob） */
@@ -285,8 +294,13 @@ class BrowserAudioEngine {
 
   // ===== 播放列表 =====
 
-  /** 设置歌单（manifest）并重建播放列表 */
+  /**
+   * 设置歌单（manifest）并重建播放列表。
+   * 与桌面 refresh_playlist 对齐：播放集合里已不存在的歌自动剔除（保留"已清空"标记），
+   * 当前曲目按曲名重新定位（删除/刷新后下标不会串到别的歌）。
+   */
   setPlaylist(songs: ManifestSong[]): void {
+    const currentName = this.currentName;
     this.songInfo.clear();
     this.order = [];
     for (const s of songs) {
@@ -294,7 +308,10 @@ class BrowserAudioEngine {
       this.songInfo.set(s.name, s);
       this.order.push(s.name);
     }
-    if (this.index >= this.order.length) this.index = -1;
+    if (this.activeList !== null) {
+      this.activeList = this.activeList.filter((name) => this.songInfo.has(name));
+    }
+    this.index = currentName ? this.order.indexOf(currentName) : -1;
     this.emitPlaylist();
     if (this.order.length === 0) {
       busEmit("music-no-music", undefined);
@@ -312,6 +329,49 @@ class BrowserAudioEngine {
   /** 查询歌曲信息（供分片读取等命令用） */
   getSongInfo(name: string): ManifestSong | undefined {
     return this.songInfo.get(name);
+  }
+
+  /** 当前歌单全部曲名（快照；供目录重命名/删除等命令按引擎路径收敛） */
+  getSongNames(): string[] {
+    return [...this.order];
+  }
+
+  /**
+   * 设置播放集合（active queue）：去重保序，只保留当前歌单里存在的歌。
+   * 集合内没有有效歌曲时等价于"已清空"（自动播完停止，手动切歌回落全库）。
+   */
+  setPlayQueue(songs: string[]): void {
+    const seen = new Set<string>();
+    const next: string[] = [];
+    for (const raw of songs) {
+      const name = String(raw ?? "");
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      if (this.songInfo.has(name)) next.push(name);
+    }
+    this.activeList = next;
+    busEmit("music-queue", { songs: [...next], active: true });
+  }
+
+  /** 清空播放集合：手动切歌回落全库，自动播完停止（与桌面 clear_play_list 对齐） */
+  clearPlayQueue(): void {
+    this.activeList = [];
+    busEmit("music-queue", { songs: [], active: true });
+  }
+
+  /** 当前播放集合快照：null=未启用（全库），[]=已清空，非空=集合曲名 */
+  getActiveQueue(): string[] | null {
+    return this.activeList === null ? null : [...this.activeList];
+  }
+
+  /** 当前播放范围：集合非空 → 集合；否则全库（含"集合已清空"时的回落） */
+  private workingList(): string[] {
+    return this.activeList && this.activeList.length > 0 ? this.activeList : this.order;
+  }
+
+  /** 集合是否处于"已清空"状态（Some(空)）：自动切歌应停止，手动切歌回落全库 */
+  private isActiveListCleared(): boolean {
+    return this.activeList !== null && this.activeList.length === 0;
   }
 
   /** 设置用户自定义标签覆盖（music_update_tag 时调用） */
@@ -440,7 +500,9 @@ class BrowserAudioEngine {
   async toggle(): Promise<void> {
     if (this.audio.paused) {
       if (!this.audio.src && this.order.length > 0) {
-        await this.play(this.order[0]);
+        // 首次播放从当前播放范围的第一首起播（有播放集合时不能落到集合外）
+        const first = this.workingList()[0] ?? this.order[0];
+        await this.play(first);
       } else {
         await this.audio.play();
       }
@@ -449,11 +511,11 @@ class BrowserAudioEngine {
     }
   }
 
-  async next(): Promise<void> {
-    if (this.order.length === 0) return;
-    const nextIdx = this.pickNextIndex(false);
-    this.index = nextIdx;
-    const name = this.order[nextIdx];
+  /** 切到全库 order 的指定下标并播放（next/prev/advance 共用） */
+  private async switchToIndex(index: number): Promise<void> {
+    if (index < 0 || index >= this.order.length) return;
+    this.index = index;
+    const name = this.order[index];
     const url = await this.resolveUrl(name);
     this.pendingStartSec = 0;
     this.lastSrc = url;
@@ -465,6 +527,13 @@ class BrowserAudioEngine {
     }
   }
 
+  async next(): Promise<void> {
+    if (this.order.length === 0) return;
+    const nextIdx = this.pickNextIndex(false);
+    if (nextIdx < 0) return;
+    await this.switchToIndex(nextIdx);
+  }
+
   async prev(): Promise<void> {
     if (this.order.length === 0) return;
     // 播放超过 3s 时"上一首"回到本曲开头
@@ -472,18 +541,9 @@ class BrowserAudioEngine {
       this.audio.currentTime = 0;
       return;
     }
-    const prevIdx = this.index <= 0 ? this.order.length - 1 : this.index - 1;
-    this.index = prevIdx;
-    const name = this.order[prevIdx];
-    const url = await this.resolveUrl(name);
-    this.pendingStartSec = 0;
-    this.lastSrc = url;
-    this.audio.src = url;
-    try {
-      await this.audio.play();
-    } catch {
-      /* 忽略 */
-    }
+    const prevIdx = this.pickPrevIndex();
+    if (prevIdx < 0) return;
+    await this.switchToIndex(prevIdx);
   }
 
   async seek(seconds: number): Promise<void> {
@@ -511,30 +571,63 @@ class BrowserAudioEngine {
   private async advance(): Promise<void> {
     if (this.order.length === 0) return;
     const nextIdx = this.pickNextIndex(true);
-    this.index = nextIdx;
-    const name = this.order[nextIdx];
-    const url = await this.resolveUrl(name);
-    this.pendingStartSec = 0;
-    this.lastSrc = url;
-    this.audio.src = url;
-    try {
-      await this.audio.play();
-    } catch {
-      /* 忽略 */
-    }
+    // 播放集合已清空：播完当前歌即停（不自动切歌）
+    if (nextIdx < 0) return;
+    await this.switchToIndex(nextIdx);
   }
 
-  /** 选下一首。auto=true 遵循模式；auto=false（手动切歌）恒推进 */
+  /**
+   * 选下一首（返回全库 order 下标；-1 = 不切歌）。
+   * 优先在播放集合（active queue）内选歌；集合为空/未启用时回落全库。
+   * auto=true 遵循模式（loop 重播当前、集合已清空则停止）；auto=false（手动切歌）恒推进。
+   */
   private pickNextIndex(auto: boolean): number {
     if (this.order.length === 0) return -1;
-    if (auto && this.mode === "loop") return this.index;
-    if (this.mode === "shuffle") {
-      if (this.order.length === 1) return 0;
-      let n = this.index;
-      while (n === this.index) n = Math.floor(Math.random() * this.order.length);
-      return n;
+    // 集合已清空：自然播完停止自动切歌；手动切歌回落全库（与桌面 get_next_song 对齐）
+    if (auto && this.isActiveListCleared()) return -1;
+    const working = this.workingList();
+    if (working.length === 0) return -1;
+    const current = this.currentName;
+    const curPos = current ? working.indexOf(current) : -1;
+    const toOrderIndex = (name: string): number => this.order.indexOf(name);
+
+    if (this.mode === "loop" && auto) {
+      // 单曲循环：重播当前歌；当前歌不在播放范围（切了集合/播了集合外的歌）→ 集合第一首
+      return toOrderIndex(curPos >= 0 ? working[curPos] : working[0]);
     }
-    return (this.index + 1) % this.order.length;
+    if (this.mode === "shuffle") {
+      if (working.length === 1) return toOrderIndex(working[0]);
+      let n = curPos;
+      while (n === curPos) n = Math.floor(Math.random() * working.length);
+      return toOrderIndex(working[n]);
+    }
+    // 顺序/列表循环（以及 loop 模式下的手动切歌）：在播放范围内按当前歌定位并回绕；
+    // 当前歌不在范围内 → 从播放范围第一首开始
+    const nextPos = curPos < 0 ? 0 : (curPos + 1) % working.length;
+    return toOrderIndex(working[nextPos]);
+  }
+
+  /**
+   * 选上一首（返回全库 order 下标；-1 = 不切歌）。
+   * 优先在播放集合内回退；集合已清空/未启用时回落全库（与桌面 get_prev_song 对齐）。
+   */
+  private pickPrevIndex(): number {
+    if (this.order.length === 0) return -1;
+    const working = this.workingList();
+    if (working.length === 0) return -1;
+    const current = this.currentName;
+    const curPos = current ? working.indexOf(current) : -1;
+    const toOrderIndex = (name: string): number => this.order.indexOf(name);
+
+    if (this.mode === "shuffle") {
+      if (working.length === 1) return toOrderIndex(working[0]);
+      let n = curPos;
+      while (n === curPos) n = Math.floor(Math.random() * working.length);
+      return toOrderIndex(working[n]);
+    }
+    // 顺序/循环：当前歌在范围内取上一首并回绕；不在范围内 → 集合最后一首（与桌面对齐）
+    const prevPos = curPos <= 0 ? working.length - 1 : curPos - 1;
+    return toOrderIndex(working[prevPos]);
   }
 
   // ===== 查询（fire-and-forget，通过事件回传） =====
@@ -555,16 +648,40 @@ class BrowserAudioEngine {
 
   emitPlaylist(): void {
     const meta = loadMusicMeta();
+    const hasOwn = (obj: Record<string, unknown> | undefined, key: string): boolean =>
+      !!obj && Object.prototype.hasOwnProperty.call(obj, key);
     const songs = this.order.map((name) => {
       const info = this.songInfo.get(name);
       const override = this.tagOverrides.get(name);
+      const manifest = normalizeManifestSongTag(info);
+      const metaTag = meta.tags?.[name];
+      const metaTagName =
+        metaTag && typeof metaTag.name === "string" && metaTag.name ? metaTag.name : null;
+      // 主标签优先反映本地元数据/覆盖（music_set_song_tags / music_update_tag 写入），
+      // 刷新后重读 localStorage 的 meta.tags，不会回退到 manifest 的旧标签。
+      const tag = override ? override.name : (metaTagName ?? manifest.tag);
+      const tagColor = override
+        ? (override.color ?? meta.customTags?.[override.name] ?? null)
+        : metaTagName
+          ? (metaTag?.color ?? meta.customTags?.[metaTagName] ?? null)
+          : manifest.color;
+      // 目录/多值标签：本地元数据显式写过（含空值）优先，否则回落到清单（tags.json 归一化结果）
+      const path = hasOwn(meta.paths as Record<string, unknown> | undefined, name)
+        ? (meta.paths[name] ?? "")
+        : (info?.path ?? "");
+      const metaTags = hasOwn(meta.multiTags as Record<string, unknown> | undefined, name)
+        ? meta.multiTags[name]
+        : undefined;
+      const tags = Array.isArray(metaTags)
+        ? metaTags.filter((t): t is string => typeof t === "string" && t.length > 0)
+        : manifest.tags;
       return {
         name,
-        tag: override ? override.name : (info?.tag ?? null),
-        tagColor: override ? override.color : (info?.color ?? null),
+        tag: tag ?? null,
+        tagColor: tagColor ?? null,
         // 与桌面端 PlaylistSong 对齐：目录/多值标签/来源（PWA 从 localStorage 元数据取）
-        path: meta.paths?.[name] ?? "",
-        tags: meta.multiTags?.[name] ?? [],
+        path,
+        tags,
         source: info?.source ?? "",
       };
     });
@@ -600,6 +717,10 @@ class BrowserAudioEngine {
 
     this.order.splice(idx, 1);
     this.songInfo.delete(name);
+    // 播放集合同步剔除已删歌（集合被剔空后保持"已清空"语义：自动播完停止）
+    if (this.activeList !== null) {
+      this.activeList = this.activeList.filter((n) => n !== name);
+    }
     this.emitPlaylist();
     return true;
   }

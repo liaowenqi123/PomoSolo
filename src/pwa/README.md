@@ -41,6 +41,10 @@ src/
     ├── ws.ts                    WebSocket 客户端（心跳 10s / 自动重连 / 请求-响应 id）
     ├── storage.ts               localStorage 封装（数据/设置/认证/音乐元数据）
     ├── config.ts                常量（API 地址 / 缓存名 / PWA 版本）
+    ├── pwaSettings.ts           被砍板块开关守卫（恢复默认/旧数据收敛 + iOS 隐藏音量）
+    ├── statsBridge.ts           完成/正向计时 → 统计、跨天刷新今日计数（对齐桌面 App.vue）
+    ├── statusText.ts            计时器状态文案（对齐桌面 App.vue）
+    ├── __tests__/               PWA 专属层回归测试（vitest）
     ├── music/                   音乐子系统
     │   ├── engine.ts            HTML5 Audio 引擎（事件与桌面端一致 + Media Session + 会话快照）
     │   ├── library.ts           本地库索引（P2P/下载歌名持久化，防刷新丢失）
@@ -94,7 +98,14 @@ PWA 自己的引擎/WS 客户端经 `eventBus.ts` 喂给 `listen()`，MusicPlaye
 - 内置主题曲随构建发布（`/tracks/`），**离线可播**；
 - 其余曲目走服务器曲库 `/music/`，播放即进 Cache Storage（`pomo-pwa-music-v1`），缓存后离线可听；
 - SW 只预缓存外壳（排除 mp3），避免首屏 14.5MB 拖慢；
-- 标签改动存 localStorage，与桌面端互不影响；
+- 标签改动存 localStorage，与桌面端互不影响；`music_get_playlist` 主标签/多值标签/目录/颜色
+  优先反映本地元数据（`music_set_song_tags` 立即生效，刷新后仍从 localStorage 恢复）；
+- **播放集合（active queue，2026-12 修复）**：`music_set_playlist / clear_playlist` 真正作用于引擎，
+  上一首/下一首/自动播完只在集合内选歌；集合清空后自动播完停止、手动切歌回落全库；
+  删除/刷新歌单时集合自动收敛（与桌面 `audio_player.rs` 的 `active_list` 语义一致）；
+- **清单标签归一化（2026-12 修复）**：`generate-music-manifest.mjs` 兼容 `tags.json` 的字符串 /
+  `{name,color}` / `{tags,path,source}` 三种形状，只输出字符串 `tag`（另附 `tags`/`path`）；
+  运行时 `loadManifest` / `emitPlaylist` 仍会兜底归一化旧清单里的对象标签；
 - **已下载/P2P 音乐持久化（v0.5+）**：
   - 缓存名 `pomo-pwa-music-v1` **恒定，勿随版本改**（改=旧缓存被当过期清除="刷新后歌全消失"）；
   - P2P 收到的歌（source=local）名单持久化到 `pomo-pwa:library`，字节在 IndexedDB；
@@ -158,8 +169,13 @@ PWA 外壳是**流式全窗口布局**（不做整壳缩放），按断点分级
 - 无 Rust 能力：无本地文件系统/前台检测/系统通知（`window.showNotification` 用浏览器 Notification）；
 - 认证：**不保存明文密码**，靠 refresh token（30 天滚动）自动登录；
 - 服务器曲库未托管前，library 歌曲播放失败（内置曲不受影响）；
-- 登录态变化时 WS 自动用新 token 重连；登出调用 `ws.disconnect()`；
+- 登录态变化时 WS 自动用新 token 重连；登出调用 `ws.disconnect()`；服务器鉴权失败（1008）时
+  先刷新 token，仅刷新成功才重连（未登录/refresh 被拒/刷新失败停止重连，不再无限重连）；
 - **WS 自动 wss**：HTTPS 页面或后端为 https 时自动 `wss://`（与桌面端 Rust 侧 TLS 为同源问题）；
+- **设置守卫**：PWA 下统计/AI/菜园/图表/设备等被砍板块开关恒为关闭——设置→恢复默认或旧数据把
+  它们置 true 时立即收敛，不会在刷新前露出关不掉的死按钮；iOS/iPadOS 额外隐藏无效的音量按钮；
+- **更新检测**：以页面加载时的 SW controller 为基线，`controllerchange`（skipWaiting 直接接管）
+  同样算发现新版本，避免误报「已是最新」；SW 注册只由 `registerSW.js` 负责；
 - 开发默认指向 `https://api.pomogrow.top`（后端权威域名），联调需服务器 CORS（见 PWA-requirements P2）。
 
 ## 测试
@@ -168,7 +184,9 @@ PWA 外壳是**流式全窗口布局**（不做整壳缩放），按断点分级
 - 传歌 P2P 的**事件时序**有专门用例锁定（`src/stores/__tests__/music.test.ts`
   「加入房间快照」组：`music:state`/`music:sync_state` 先于 `music:dj_changed` 到达时必须仍带
   `p2p` 标志请求，且只发一次；身份始终不来时上限内降级中转；等待期间切歌则不发过期请求）；
-- PWA 专属薄层（ws/http/engine）依赖浏览器 API，暂未纳入 vitest（浏览器冒烟待部署后人工验证）。
+- PWA 专属薄层回归测试在 `src/pwa/__tests__/`（引擎播放集合/标签、设置守卫、统计桥、状态文案、
+  WS 重连/登出、更新检测、清单归一化），随 `npm test` 一起运行，也可定向跑：
+  `npx vitest run src/pwa/__tests__`；清单生成器 fixture 测试见 `temp-debug/pwa-manifest.test.ts`。
 
 ## 对接文档
 

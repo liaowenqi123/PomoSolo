@@ -148,21 +148,41 @@ export async function cmdMusicUpdateTag(args: Record<string, unknown>): Promise<
   return { success: true };
 }
 
-// ===== 音乐库管理（目录树 / 播放集合 Set，PWA 实现 = localStorage 元数据） =====
+// ===== 音乐库管理（目录树 / 播放集合 Set，PWA 实现 = localStorage 元数据 + 引擎 active queue） =====
 
-/** 设置播放集合：PWA 播放引擎本身在前端，队列为 UI 本地状态，命令 no-op */
-export async function cmdMusicSetPlaylist(): Promise<{ success: boolean }> {
+/**
+ * 设置播放集合：推入引擎的 active queue（去重保序，只保留当前歌单内的歌）。
+ * 语义与桌面端 music_set_playlist 一致：之后 next/prev/自动播完只在集合内选歌。
+ */
+export async function cmdMusicSetPlaylist(args: Record<string, unknown>): Promise<{ success: boolean }> {
+  const songs = Array.isArray(args.songs) ? (args.songs as unknown[]).map(String) : [];
+  audioEngine.setPlayQueue(songs);
   return { success: true };
 }
 
-/** 清空播放集合：no-op（引擎由 UI 状态驱动停止） */
+/** 清空播放集合：手动切歌回落全库，自动播完停止（与桌面端 music_clear_playlist 一致） */
 export async function cmdMusicClearPlaylist(): Promise<{ success: boolean }> {
+  audioEngine.clearPlayQueue();
   return { success: true };
 }
 
 function normalizePath(p: unknown): string {
   const s = String(p ?? "");
   return s.split("/").filter((x) => x.length > 0).join("/");
+}
+
+/**
+ * 歌曲当前生效的目录：本地元数据显式写过（含显式 ""=未分类）优先，
+ * 否则回落到清单/引擎里的 path（与 engine.emitPlaylist 的读取优先级一致）。
+ */
+function effectiveSongPath(m: MusicMeta, name: string): string {
+  if (Object.prototype.hasOwnProperty.call(m.paths, name)) return m.paths[name] ?? "";
+  return audioEngine.getSongInfo(name)?.path ?? "";
+}
+
+/** 本地元数据 + 引擎歌单里的全部曲名（去重），供整目录迁移时一并收敛 */
+function allKnownSongs(m: MusicMeta): string[] {
+  return [...new Set([...Object.keys(m.paths), ...audioEngine.getSongNames()])];
 }
 
 export async function cmdMusicMoveSong(args: Record<string, unknown>): Promise<{
@@ -232,10 +252,14 @@ export async function cmdMusicSetSongTags(args: Record<string, unknown>): Promis
     : [];
   const m = meta();
   m.multiTags[songName] = tags;
-  m.tags[songName] = tags[0]
+  const primary = tags[0]
     ? { name: tags[0], color: m.customTags[tags[0]] ?? null }
-    : { name: "自定义", color: null };
+    : { name: "自定义", color: m.customTags["自定义"] ?? null };
+  m.tags[songName] = primary;
   saveMusicMeta(m);
+  // 与桌面端 music_set_song_tags 一致：写入后立即推送最新歌单；
+  // 同时同步引擎内存覆盖，避免任何调用方在 requestPlaylist 前读到旧标签。
+  audioEngine.setTagOverride(songName, tags[0] ? primary : null);
   return { success: true };
 }
 
@@ -253,8 +277,8 @@ export async function cmdMusicRenameDir(args: Record<string, unknown>): Promise<
   const newPath = segs.length > 1 ? `${segs.slice(0, -1).join("/")}/${newName}` : newName;
   const m = meta();
   let updated = 0;
-  for (const s of Object.keys(m.paths)) {
-    const p = m.paths[s];
+  for (const s of allKnownSongs(m)) {
+    const p = effectiveSongPath(m, s);
     if (p === oldPath) {
       m.paths[s] = newPath;
       updated += 1;
@@ -289,8 +313,8 @@ export async function cmdMusicDeleteDir(args: Record<string, unknown>): Promise<
   if (!path) return { success: false, error: "「未分类」不可删除" };
   const m = meta();
   let updated = 0;
-  for (const s of Object.keys(m.paths)) {
-    const p = m.paths[s];
+  for (const s of allKnownSongs(m)) {
+    const p = effectiveSongPath(m, s);
     if (p === path || p.startsWith(`${path}/`)) {
       m.paths[s] = "";
       updated += 1;

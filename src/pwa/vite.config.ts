@@ -41,7 +41,10 @@ export default defineConfig({
             handler: "CacheFirst",
             options: {
               cacheName: "pomo-pwa-music-v1",
-              expiration: { maxEntries: 30, maxAgeSeconds: 60 * 60 * 24 * 365 },
+              // 与 /music/ 路由共用 pomo-pwa-music-v1：ExpirationPlugin 按整个 cache 计数，
+              // 两条路由必须用同一上限（≥ 曲库 200 首），否则 /tracks/ 的 30 条上限
+              // 会在解锁曲库后把已缓存/已下载的歌裁掉。
+              expiration: { maxEntries: 200, maxAgeSeconds: 60 * 60 * 24 * 365 },
             },
           },
           {

@@ -39,6 +39,10 @@ import { audioEngine } from "./music/engine";
 import { PWA_VERSION } from "./config";
 import { checkForUpdate, applyUpdate, onUpdateStatus } from "./update";
 import { cmdMusicSyncRequestState } from "./tauri/commands/musicSync";
+import { getPwaForcedOffSettings, installPwaSettingsGuard } from "./pwaSettings";
+import { installPwaStatsBridge } from "./statsBridge";
+import { resolveTimerStatus } from "./statusText";
+import { on as onBus } from "./eventBus";
 
 const timer = useTimerStore();
 const settings = useSettingsStore();
@@ -54,6 +58,11 @@ watch(
   (locked) => audioEngine.setControlLocked(locked),
   { immediate: true },
 );
+
+// ===== 被砍板块的开关守卫 =====
+// 恢复默认/旧设置/云端合并可能把 统计/AI/菜园/图表 等开关置 true（对应开关在 PWA 设置面板里被隐藏），
+// 这里同步收敛回 PWA 默认（关闭），避免刷新前露出关不掉的死按钮。
+const stopSettingsGuard = installPwaSettingsGuard(settings);
 
 // ===== 加载状态 =====
 const loading = ref(true);
@@ -84,6 +93,9 @@ function closeMobileSidebar() {
 
 // ===== 当前专注任务备注 =====
 const note = ref("");
+
+// ===== 统计桥：完成/正向计时落统计 + 跨天刷新今日计数（对齐桌面 App.vue） =====
+const stopStatsBridge = installPwaStatsBridge(timer, stats, () => note.value);
 
 // ===== 计划模式任务列表 =====
 interface PlanItem {
@@ -118,6 +130,11 @@ const currentPlanType = computed<TimerMode>(() => {
 
 const displayMode = computed<TimerMode>(() =>
   timer.appMode === "plan" ? currentPlanType.value : timer.mode,
+);
+
+/** 计时器下方状态文案（对齐桌面 src/App.vue 的 statusText 语义） */
+const statusText = computed<string>(() =>
+  resolveTimerStatus(timer.phase, timer.appMode, displayMode.value),
 );
 
 function applyPlanItem(item: PlanItem): void {
@@ -188,6 +205,7 @@ const updateDismissed = ref(false);
 const updateToastVisible = ref(false);
 const updateMessage = ref("");
 let unsubUpdate: (() => void) | null = null;
+let unsubAuthInvalid: (() => void) | null = null;
 
 unsubUpdate = onUpdateStatus((s) => {
   updateAvailable.value = s.available && !updateDismissed.value;
@@ -218,18 +236,14 @@ onMounted(async () => {
   timer.todayCount = stats.todayCount;
   timer.totalMinutes = stats.totalMinutes;
   timer.init();
-  // PWA 侧收尾：把桌面端 PWA 不适用的设置项关掉（按钮隐藏）
-  await settings.updateAll({
-    showGardenBtn: false,
-    showStatsBtn: false,
-    showAiBtn: false,
-    showChartsBtn: false,
-    plantWheelMode: false,
-    showDeviceBtn: false,
-    shareInstaller: false,
-  });
+  // PWA 侧收尾：把桌面端 PWA 不适用的设置项关掉（按钮隐藏；守卫也会兜底）
+  await settings.updateAll(getPwaForcedOffSettings());
   // 初始化认证 store（加载模式 + 测试连接 + 恢复会话）
   void auth.init();
+  // WS 鉴权失败（refresh token 被服务器拒绝等）→ 回到未登录态（清 session，避免 UI 仍显示已登录）
+  unsubAuthInvalid = onBus("pwa-auth-invalid", () => {
+    void auth.logout().catch(() => {});
+  });
   document.documentElement.classList.toggle("dark-theme", settings.isDark);
   document.body.classList.toggle("dark-theme", settings.isDark);
   window.addEventListener("keydown", handleKeydown);
@@ -292,20 +306,10 @@ onUnmounted(() => {
   mq?.removeEventListener("change", onMqChange);
   document.removeEventListener("visibilitychange", handleVisibilityResync);
   unsubUpdate?.();
+  unsubAuthInvalid?.();
+  stopSettingsGuard();
+  stopStatsBridge();
 });
-
-// ===== 完成事件 → 记录统计（菜园子/专注模式已在 PWA 砍去） =====
-watch(
-  () => timer.completionId,
-  async (id, prevId) => {
-    if (id > prevId) {
-      const minutes = timer.lastCompletedMinutes;
-      await stats.recordSession(minutes, note.value);
-      timer.todayCount = stats.todayCount;
-      timer.totalMinutes = stats.totalMinutes;
-    }
-  },
-);
 
 // ===== 计划模式：完成任意一项 → 自动进入下一项 =====
 watch(
@@ -494,17 +498,7 @@ watch(
               <button class="btn btn-reset" @click="onResetClick">重置</button>
             </div>
 
-            <p class="status">
-              {{
-                timer.phase === "running"
-                  ? displayMode === "work"
-                    ? "专注中..."
-                    : "休息中..."
-                  : timer.appMode === "plan"
-                    ? "准备开始计划"
-                    : "准备开始专注工作"
-              }}
-            </p>
+            <p class="status">{{ statusText }}</p>
           </div>
 
           <!-- 音乐播放器（预检就绪后才渲染；绝对定位在 main 底部居中） -->

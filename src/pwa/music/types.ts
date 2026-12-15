@@ -12,10 +12,18 @@ export interface ManifestSong {
    * 清单本身不会产生该值）。
    */
   source: "bundled" | "library" | "local";
-  /** 预设标签（学习/运动/休息/主题曲…） */
+  /**
+   * 主标签（学习/运动/休息/主题曲…）。
+   * 构建脚本已把 tags.json 的三种历史形状（字符串 / {name,color} / {tags,path,source}）
+   * 归一化为字符串；运行时读取仍会再兜底一次（见 manifest.ts normalizeManifestSongTag）。
+   */
   tag?: string | null;
   /** 标签颜色 */
   color?: string | null;
+  /** 多值标签（tags.json v2 的 tags；缺省时由 tag 推导） */
+  tags?: string[];
+  /** 目录归属（tags.json v2 的 path；"" = 未分类） */
+  path?: string;
 }
 
 export interface MusicManifest {

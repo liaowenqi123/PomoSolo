@@ -22,14 +22,9 @@ import { LS_PREFIX } from "./config";
 // ===== 开机自检：预置 PWA 默认设置（砍去功能的按钮默认关闭，避免闪出空按钮） =====
 bootstrapSettings();
 
-// ===== Service Worker 注册（PWA 离线能力；生产环境 vite-plugin-pwa 注入） =====
-if ("serviceWorker" in navigator && !import.meta.env.DEV) {
-  window.addEventListener("load", () => {
-    navigator.serviceWorker
-      .register("/sw.js")
-      .catch((e) => console.warn("[PWA] SW 注册失败:", e));
-  });
-}
+// ===== Service Worker 注册 =====
+// 生产构建由 vite-plugin-pwa 注入 registerSW.js（autoUpdate）在 window load 时注册 /sw.js；
+// 这里不再重复 register（旧实现与插件各注册一次，造成重复注册/更新检测竞态）。
 
 const app = createApp(App);
 app.use(createPinia());

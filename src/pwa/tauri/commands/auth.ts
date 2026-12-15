@@ -13,6 +13,7 @@
  */
 
 import { apiGet, apiPost, apiDelete } from "../../http";
+import { disconnect as wsDisconnect } from "../../ws";
 import {
   getAccessToken,
   getRefreshToken,
@@ -115,6 +116,8 @@ export async function cmdCloudRegister(args: Record<string, unknown>): Promise<{
 /** 登出 */
 export async function cmdCloudLogout(): Promise<void> {
   const token = getAccessToken();
+  // 先断开 WS（清重连/心跳定时器并停止自动重连）：否则登出后旧连接仍会重连/收推送
+  wsDisconnect();
   try {
     if (token) await apiDelete("/auth/logout");
   } catch {
