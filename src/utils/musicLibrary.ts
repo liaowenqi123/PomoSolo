@@ -74,8 +74,13 @@ export function isBuiltinSong(name: string): boolean {
  * 计数语义：每个**唯一 key** 计一首。默认 key = path，此时同一路径只计一次；
  * 调用方传 `key: 歌名` 后，多个共享同一 path 的歌曲会各自计数 —— 这才是
  * "目录里有多少首歌"的期望语义（历史 bug：同目录多首歌只显示 1）。
+ *
+ * 空目录条目（`_dirs` 登记、尚无歌曲）：传 `empty: true`。它只负责把节点挂进树里，
+ * **不贡献** count/subtreeCount —— 否则空目录会显示成"1 首"（历史 bug）。
  */
-export function buildDirTree(entries: Iterable<{ path: string; key?: string }>): DirNode[] {
+export function buildDirTree(
+  entries: Iterable<{ path: string; key?: string; empty?: boolean }>,
+): DirNode[] {
   const roots: DirNode[] = [];
   const index = new Map<string, DirNode>();
   const seen = new Set<string>();
@@ -97,6 +102,8 @@ export function buildDirTree(entries: Iterable<{ path: string; key?: string }>):
       }
       parent = node.children;
     }
+    // 空目录只建节点、不计数（树里显示"0 首"，删除确认也按 0 首处理）
+    if (e.empty) continue;
     // 自底向上累计 subtreeCount（含自身，最深节点 subtreeCount 即其直接数量 + 1）
     for (let i = 1; i <= segs.length; i++) {
       const p = segs.slice(0, i).join("/");

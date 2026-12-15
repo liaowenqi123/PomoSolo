@@ -4,6 +4,8 @@ import MusicTagModal from "../MusicTagModal.vue";
 
 function mountModal(overrides: Record<string, unknown> = {}) {
   return mount(MusicTagModal, {
+    // 测试里把 Teleport 内容留在组件位置，便于 wrapper.find；生产环境仍传送 body
+    global: { stubs: { teleport: true } },
     props: {
       visible: true,
       songName: "测试歌曲.mp3",
@@ -16,6 +18,23 @@ function mountModal(overrides: Record<string, unknown> = {}) {
 }
 
 describe("MusicTagModal.vue", () => {
+  it("Teleport 到 body，避免被 .music-player 层叠上下文裁小/被 sheet 遮挡", async () => {
+    const wrapper = mount(MusicTagModal, {
+      props: {
+        visible: true,
+        songName: "测试歌曲.mp3",
+        currentTag: null,
+        customTags: {},
+        advancedColorEnabled: false,
+      },
+    });
+    await wrapper.vm.$nextTick();
+    expect(document.body.querySelector(".music-tag-modal")).not.toBeNull();
+    expect(wrapper.find(".music-tag-modal").exists()).toBe(false);
+    wrapper.unmount();
+    expect(document.body.querySelector(".music-tag-modal")).toBeNull();
+  });
+
   it("visible=false 不渲染；visible=true 显示歌曲名与标签", () => {
     const hidden = mountModal({ visible: false });
     expect(hidden.find(".music-tag-modal").exists()).toBe(false);

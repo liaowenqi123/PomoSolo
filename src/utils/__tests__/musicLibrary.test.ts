@@ -93,4 +93,21 @@ describe("musicLibrary buildDirTree（字段投影）", () => {
     expect(tree[0].name).toBe("内置");
     expect(tree[0].subtreeCount).toBe(3);
   });
+
+  it("空目录条目只建节点、不贡献计数（空目录显示 0 首，祖先也不被虚增）", () => {
+    const tree = buildDirTree([
+      { path: "导入/周杰伦", key: "a.mp3" },
+      { path: "纯空目录", key: "__empty__:纯空目录", empty: true },
+      { path: "导入/空子目录", key: "__empty__:导入/空子目录", empty: true },
+    ]);
+    const dirImport = tree.find((n) => n.name === "导入")!;
+    // 只有周杰伦里那首歌计入祖先；空子目录不计数
+    expect(dirImport.subtreeCount).toBe(1);
+    const emptyChild = dirImport.children.find((n) => n.name === "空子目录")!;
+    expect(emptyChild.count).toBe(0);
+    expect(emptyChild.subtreeCount).toBe(0);
+    const pureEmpty = tree.find((n) => n.name === "纯空目录")!;
+    expect(pureEmpty.count).toBe(0);
+    expect(pureEmpty.subtreeCount).toBe(0);
+  });
 });

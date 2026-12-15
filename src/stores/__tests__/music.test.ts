@@ -1775,24 +1775,48 @@ describe("useMusicStore", () => {
 
   it("renameDir 重命名后本地树投影同步（含子目录与当前筛选）", async () => {
     const s = useMusicStore();
-    s.handlePlaylist({ songs: [songObj("a.mp3", "导入/周杰伦", []), songObj("b.mp3", "导入/周杰伦/范特西", [])] });
+    s.handlePlaylist({
+      songs: [songObj("a.mp3", "导入/周杰伦", []), songObj("b.mp3", "导入/周杰伦/范特西", [])],
+      dirs: ["导入/周杰伦/空子目录", "独立空目录"],
+    });
     s.toggleDir("导入/周杰伦");
     const res = await s.renameDir("导入/周杰伦", "依然范特西");
     expect(res.ok).toBe(true);
     expect(s.songMeta["a.mp3"].path).toBe("导入/依然范特西");
     expect(s.songMeta["b.mp3"].path).toBe("导入/依然范特西/范特西");
     expect(s.activeDir).toBe("导入/依然范特西");
+    // 空目录注册表同步迁移（不等后端事件）；空目录节点计数为 0
+    expect(s.emptyDirs).toEqual(["导入/依然范特西/空子目录", "独立空目录"]);
+    const zhou = s.dirTree
+      .find((n: { path: string }) => n.path === "导入")!
+      .children.find((n: { path: string }) => n.path === "导入/依然范特西")!;
+    const emptyChild = zhou.children.find(
+      (n: { path: string }) => n.path === "导入/依然范特西/空子目录",
+    )!;
+    expect(emptyChild.count).toBe(0);
+    expect(emptyChild.subtreeCount).toBe(0);
+    const standalone = s.dirTree.find((n: { path: string }) => n.path === "独立空目录")!;
+    expect(standalone.count).toBe(0);
+    expect(standalone.subtreeCount).toBe(0);
   });
 
   it("deleteDir 目录删除后歌曲归未分类，筛选自动复位", async () => {
     const s = useMusicStore();
-    s.handlePlaylist({ songs: [songObj("a.mp3", "旧目录", []), songObj("b.mp3", "旧目录/子", [])] });
+    s.handlePlaylist({
+      songs: [songObj("a.mp3", "旧目录", []), songObj("b.mp3", "旧目录/子", [])],
+      dirs: ["旧目录/空子目录", "保留空目录"],
+    });
     s.toggleDir("旧目录");
     const res = await s.deleteDir("旧目录");
     expect(res.ok).toBe(true);
     expect(s.songMeta["a.mp3"].path).toBe("");
     expect(s.songMeta["b.mp3"].path).toBe("");
     expect(s.activeDir).toBeNull();
+    // 该目录及子目录的空目录登记一并剔除，其它空目录保留且计数为 0
+    expect(s.emptyDirs).toEqual(["保留空目录"]);
+    expect(s.dirTree.map((n: { path: string }) => n.path)).toEqual(["保留空目录"]);
+    expect(s.dirTree[0].count).toBe(0);
+    expect(s.dirTree[0].subtreeCount).toBe(0);
   });
 
   it("markP2pSong 仅当无目录时设置「{用户名}传输」", async () => {

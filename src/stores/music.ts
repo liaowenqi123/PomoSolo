@@ -500,7 +500,7 @@ export const useMusicStore = defineStore("music", () => {
     const derivedDirs = new Set(collectDirPaths(buildDirTree(songEntries)));
     const emptyEntries = emptyDirs.value
       .filter((p) => !derivedDirs.has(p))
-      .map((p) => ({ path: p, key: `__empty__:${p}` }));
+      .map((p) => ({ path: p, key: `__empty__:${p}`, empty: true }));
     return buildDirTree([...songEntries, ...emptyEntries]);
   });
 
@@ -2045,6 +2045,12 @@ export const useMusicStore = defineStore("music", () => {
               ? newPath
               : `${newPath}${activeDir.value.slice(oldPath.length)}`;
         }
+        // 空目录注册表同步迁移（与 Rust rename_dir 的 _dirs 前缀替换一致；空目录树/计数立刻一致）
+        emptyDirs.value = emptyDirs.value.map((p) => {
+          if (p === oldPath) return newPath;
+          if (p.startsWith(prefix)) return `${newPath}${p.slice(oldPath.length)}`;
+          return p;
+        });
         void requestPlaylist();
         return { ok: true };
       }
@@ -2066,6 +2072,8 @@ export const useMusicStore = defineStore("music", () => {
           if (meta.path === path || meta.path.startsWith(prefix)) meta.path = "";
         }
         if (activeDir.value !== null && isInDir(activeDir.value, path)) activeDir.value = null;
+        // 空目录注册表同步剔除该目录及其子目录（与 Rust delete_dir 的 _dirs retain 一致）
+        emptyDirs.value = emptyDirs.value.filter((p) => p !== path && !p.startsWith(prefix));
         void requestPlaylist();
         return { ok: true };
       }

@@ -262,13 +262,20 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div
-    v-if="visible"
-    class="app-modal-overlay music-tag-modal-overlay"
-    @click="handleBackdropClick"
-    @keydown="handleKeydown"
-  >
-    <div class="music-tag-modal" role="dialog" aria-modal="true">
+  <!--
+    必须 Teleport 到 body：MusicTagModal 由 MusicPlayer 渲染，而 .music-player 带
+    transform + --z-overlay-ui 层叠上下文；留在内部时 position:absolute 遮罩会相对
+    播放器定位（实测仅 298×105）且被全屏音乐库 sheet 盖住。固定定位到 body 后
+    与窗口 chrome/sheet 使用同一坐标系，层级由 --z-modal-top 保证。
+  -->
+  <Teleport to="body">
+    <div
+      v-if="visible"
+      class="app-modal-overlay music-tag-modal-overlay"
+      @click="handleBackdropClick"
+      @keydown="handleKeydown"
+    >
+      <div class="music-tag-modal" role="dialog" aria-modal="true">
       <h3 class="music-tag-modal__title">选择标签</h3>
       <p class="music-tag-modal__song-name">{{ songName }}</p>
 
@@ -355,12 +362,14 @@ onBeforeUnmount(() => {
 
         <button class="tag-add-btn" type="button" @click="onAddCustom">添加</button>
       </div>
+      </div>
     </div>
-  </div>
+  </Teleport>
 </template>
 
 <style scoped>
 .music-tag-modal-overlay {
+  position: fixed; /* 脱离 .container/.music-player 的定位与层叠上下文 */
   z-index: var(--z-modal-top); /* 高于 Charts / DownloadDialog 等弹窗 */
 }
 

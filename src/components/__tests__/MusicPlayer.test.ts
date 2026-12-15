@@ -101,8 +101,8 @@ function makeStore(overrides: Record<string, unknown> = {}) {
         addToFavorites: vi.fn(async () => true),
         markP2pSong: vi.fn(),
         createDir: vi.fn(async () => ({ ok: true })),
-        renameDir: vi.fn(),
-        deleteDir: vi.fn(),
+        renameDir: vi.fn(async () => ({ ok: true })),
+        deleteDir: vi.fn(async () => ({ ok: true })),
       },
       overrides,
     ),
@@ -1061,15 +1061,20 @@ describe("MusicPlayer.vue", () => {
     const wrapper = mountComponent();
     await openFullLibrary(wrapper);
     await wrapper.find(".music-playlist__tag").trigger("click");
-    expect(wrapper.find(".music-tag-modal").exists()).toBe(true);
+    // MusicTagModal Teleport 到 body（避免被 .music-player 层叠上下文裁小）
+    const tagModal = () => document.body.querySelector(".music-tag-modal");
+    expect(tagModal()).not.toBeNull();
     expect(wrapper.find(".music-playlist").isVisible()).toBe(true);
     // 在弹窗内按下：不能被当成"面板外按下"关掉底层音乐库
-    await wrapper.find(".music-tag-modal .tag-option").trigger("pointerdown");
+    tagModal()!
+      .querySelector(".tag-option")!
+      .dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+    await wrapper.vm.$nextTick();
     expect(wrapper.find(".music-playlist").isVisible()).toBe(true);
     // Esc：弹窗自己在 document 捕获阶段关闭并阻止冒泡，底层音乐库保持打开
     document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     await wrapper.vm.$nextTick();
-    expect(wrapper.find(".music-tag-modal").exists()).toBe(false);
+    expect(tagModal()).toBeNull();
     expect(wrapper.find(".music-playlist").isVisible()).toBe(true);
     wrapper.unmount();
   });
@@ -1095,6 +1100,502 @@ describe("MusicPlayer.vue", () => {
     wrapper = mountComponent();
     expect(wrapper.find(".music-btn--mode").exists()).toBe(false);
     expect(wrapper.find(".music-btn--play").exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  // ===== 目录重命名 / 删除（右键目录行 / 行内 ⋯ → 菜单 → 弹窗） =====
+
+  function dirMenuEl(): HTMLElement | null {
+    return document.body.querySelector(".music-playlist__dir-ctxmenu");
+  }
+
+  function dirRow(wrapper: ReturnType<typeof mountComponent>, name: string) {
+    return wrapper
+      .findAll(".music-playlist__dir-row")
+      .find((r) => r.find(".music-playlist__dir").text().includes(name))!;
+  }
+
+  function dialogEl(): HTMLElement | null {
+    return document.body.querySelector(".music-dir-dialog");
+  }
+
+  function dialogInput(): HTMLInputElement {
+    return document.body.querySelector(".music-dir-dialog__input") as HTMLInputElement;
+  }
+
+  function dialogError(): string {
+    return document.body.querySelector(".music-dir-dialog__error")?.textContent ?? "";
+  }
+
+  function clickDialogButton(text: string) {
+    const btn = [...(dialogEl()?.querySelectorAll("button") ?? [])].find((b) =>
+      b.textContent?.includes(text),
+    );
+    expect(btn, `弹窗按钮「${text}」`).toBeTruthy();
+    (btn as HTMLButtonElement).click();
+  }
+
+  /** 右键目录行 → 点菜单项（重命名 / 删除目录）→ 等弹窗渲染 */
+  async function openDirMenuAction(
+    wrapper: ReturnType<typeof mountComponent>,
+    name: string,
+    action: "重命名" | "删除目录",
+  ) {
+    await dirRow(wrapper, name).trigger("contextmenu", { clientX: 120, clientY: 120 });
+    const menu = dirMenuEl();
+    expect(menu, "目录右键菜单").toBeTruthy();
+    const btn = [...menu!.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes(action),
+    );
+    expect(btn, `菜单项「${action}」`).toBeTruthy();
+    (btn as HTMLButtonElement).click();
+    await wrapper.vm.$nextTick();
+  }
+
+  function setInputValue(el: HTMLInputElement, value: string) {
+    el.value = value;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  function pressEnter(el: HTMLElement) {
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  }
+
+  it("目录行提供右键菜单与行内 ⋯ 入口；菜单内 pointerdown 不关音乐库，Esc/点外部可关闭", async () => {
+    mockStore = makeStore({
+      dirTree: [
+        { path: "导入", name: "导入", children: [], count: 1, subtreeCount: 1 },
+        { path: "喜欢", name: "喜欢", children: [], count: 1, subtreeCount: 1 },
+      ],
+    });
+    const wrapper = mountComponent();
+    await openFullLibrary(wrapper);
+
+    // 1) 右键目录行 → 弹出操作菜单（含重命名 / 删除目录）
+    await dirRow(wrapper, "导入").trigger("contextmenu", { clientX: 100, clientY: 100 });
+    let menu = dirMenuEl();
+    expect(menu).toBeTruthy();
+    expect(menu!.textContent).toContain("重命名");
+    expect(menu!.textContent).toContain("删除目录");
+    expect(menu!.getAttribute("data-dir-menu-path")).toBe("导入");
+
+    // 菜单内 pointerdown 不得关掉底层音乐库（与歌曲右键菜单同一坑）
+    menu!.querySelector("button")!.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+    await wrapper.vm.$nextTick();
+    expect(wrapper.find(".music-playlist").isVisible()).toBe(true);
+    expect(dirMenuEl()).toBeTruthy();
+
+    // Esc 关闭目录菜单，但不收起底层音乐库
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await wrapper.vm.$nextTick();
+    expect(dirMenuEl()).toBeNull();
+    expect(wrapper.find(".music-playlist").isVisible()).toBe(true);
+
+    // 2) 行内 ⋯ 入口（触屏 / 键盘可发现，不依赖右键）
+    await wrapper.find('[data-dir-more="喜欢"]').trigger("click");
+    menu = dirMenuEl();
+    expect(menu).toBeTruthy();
+    expect(menu!.getAttribute("data-dir-menu-path")).toBe("喜欢");
+
+    // 点菜单外部（仍在音乐库面板内）→ 只关菜单，面板保持打开
+    const dirs = wrapper.find(".music-playlist__dirs").element as HTMLElement;
+    dirs.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+    await wrapper.vm.$nextTick();
+    expect(dirMenuEl()).toBeNull();
+    expect(wrapper.find(".music-playlist").isVisible()).toBe(true);
+
+    // 3) 键盘等价入口：聚焦目录行按 ContextMenu 键也能打开操作菜单
+    await wrapper.find('[data-dir-path="喜欢"]').trigger("keydown", { key: "ContextMenu" });
+    expect(dirMenuEl()).toBeTruthy();
+    expect(dirMenuEl()!.getAttribute("data-dir-menu-path")).toBe("喜欢");
+    wrapper.unmount();
+  });
+
+  it("目录菜单键盘可达：ContextMenu 打开后焦点在首项，方向键切换、Enter 执行，Esc 关闭并把焦点还给目录行", async () => {
+    mockStore = makeStore({
+      dirTree: [{ path: "导入", name: "导入", children: [], count: 2, subtreeCount: 2 }],
+    });
+    const wrapper = mountComponent();
+    await openFullLibrary(wrapper);
+    const dirBtn = wrapper.find('[data-dir-path="导入"]');
+
+    await dirBtn.trigger("keydown", { key: "ContextMenu" });
+    await wrapper.vm.$nextTick();
+    let menu = dirMenuEl();
+    expect(menu).toBeTruthy();
+    let items = [...menu!.querySelectorAll<HTMLElement>('button[role="menuitem"]')];
+    expect(items).toHaveLength(2);
+    // 打开即聚焦首项：「重命名…」
+    expect(document.activeElement).toBe(items[0]);
+    expect(items[0].textContent).toContain("重命名");
+
+    // ArrowDown → 「删除目录…」；ArrowUp → 回到首项
+    items[0].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+    expect(document.activeElement).toBe(items[1]);
+    expect(items[1].textContent).toContain("删除目录");
+    items[1].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+    expect(document.activeElement).toBe(items[0]);
+
+    // Esc 关闭菜单，焦点归还到目录行按钮，音乐库保持打开
+    items[0].dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await wrapper.vm.$nextTick();
+    expect(dirMenuEl()).toBeNull();
+    expect(document.activeElement).toBe(dirBtn.element);
+    expect(wrapper.find(".music-playlist").isVisible()).toBe(true);
+
+    // 再次打开：ArrowDown 到「删除目录…」，Enter 进入删除确认弹窗
+    await dirBtn.trigger("keydown", { key: "ContextMenu" });
+    await wrapper.vm.$nextTick();
+    menu = dirMenuEl()!;
+    items = [...menu.querySelectorAll<HTMLElement>('button[role="menuitem"]')];
+    items[0].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+    (document.activeElement as HTMLElement).dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+    );
+    await wrapper.vm.$nextTick();
+    expect(dialogEl()).toBeTruthy();
+    expect(dialogEl()!.textContent).toContain("删除目录");
+    expect(wrapper.find(".music-playlist").isVisible()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("目录重命名：输入框自动聚焦并预填；Enter 确认后调用 store.renameDir，activeDir/展开状态/焦点跟随新目录", async () => {
+    const renamedTree = [
+      {
+        path: "收藏",
+        name: "收藏",
+        children: [{ path: "收藏/周杰伦", name: "周杰伦", children: [], count: 2, subtreeCount: 2 }],
+        count: 0,
+        subtreeCount: 2,
+      },
+      { path: "喜欢", name: "喜欢", children: [], count: 1, subtreeCount: 1 },
+    ];
+    const renameDir = vi.fn(async (oldPath: string, newName: string) => {
+      expect(oldPath).toBe("导入");
+      expect(newName).toBe("收藏");
+      // 模拟真实 store 的本地投影：目录树/当前选中目录跟随重命名
+      mockStore.dirTree = renamedTree;
+      mockStore.activeDir = "收藏";
+      return { ok: true };
+    });
+    mockStore = makeStore({
+      activeDir: "导入",
+      dirTree: [
+        {
+          path: "导入",
+          name: "导入",
+          children: [{ path: "导入/周杰伦", name: "周杰伦", children: [], count: 2, subtreeCount: 2 }],
+          count: 0,
+          subtreeCount: 2,
+        },
+        { path: "喜欢", name: "喜欢", children: [], count: 1, subtreeCount: 1 },
+      ],
+      renameDir,
+    });
+    const wrapper = mountComponent();
+    await openFullLibrary(wrapper);
+
+    // 先展开「导入」，验证重命名后子树展开状态跟着走
+    await dirRow(wrapper, "导入").find(".music-playlist__dir-caret").trigger("click");
+    expect(dirRow(wrapper, "周杰伦").exists()).toBe(true);
+
+    await openDirMenuAction(wrapper, "导入", "重命名");
+    const input = dialogInput();
+    expect(input).toBeTruthy();
+    expect(input.value).toBe("导入");
+    expect(document.activeElement).toBe(input);
+
+    setInputValue(input, "收藏");
+    pressEnter(input);
+    await flushPromises();
+    await wrapper.vm.$nextTick();
+
+    expect(renameDir).toHaveBeenCalledWith("导入", "收藏");
+    expect(dialogEl()).toBeNull();
+    expect(wrapper.find(".music-toast").text()).toContain("已重命名为「收藏」");
+    // 当前选中目录跟随新路径
+    const active = wrapper.find(".music-playlist__dir.active");
+    expect(active.text()).toContain("收藏");
+    expect(active.attributes("data-dir-path")).toBe("收藏");
+    // 展开状态映射到新路径：子目录仍可见
+    expect(dirRow(wrapper, "周杰伦").exists()).toBe(true);
+    // 焦点回到重命名后的目录行
+    expect((document.activeElement as HTMLElement | null)?.dataset.dirPath).toBe("收藏");
+    wrapper.unmount();
+  });
+
+  it("目录重命名校验：空名称、含 /、超长、与原名相同、系统目录名、重名都拦截并提示，不调用后端", async () => {
+    const renameDir = vi.fn(async () => ({ ok: true }));
+    mockStore = makeStore({
+      dirTree: [
+        { path: "导入", name: "导入", children: [], count: 1, subtreeCount: 1 },
+        { path: "已存在目录", name: "已存在目录", children: [], count: 0, subtreeCount: 0 },
+      ],
+      renameDir,
+    });
+    const wrapper = mountComponent();
+    await openFullLibrary(wrapper);
+    await openDirMenuAction(wrapper, "导入", "重命名");
+    const input = dialogInput();
+
+    setInputValue(input, "   ");
+    pressEnter(input);
+    await wrapper.vm.$nextTick();
+    expect(dialogError()).toContain("目录名不能为空");
+
+    setInputValue(input, "a/b");
+    pressEnter(input);
+    await wrapper.vm.$nextTick();
+    expect(dialogError()).toContain("不能包含 /");
+
+    setInputValue(input, "超".repeat(25));
+    pressEnter(input);
+    await wrapper.vm.$nextTick();
+    expect(dialogError()).toContain("最多 24 个字");
+
+    setInputValue(input, "导入");
+    pressEnter(input);
+    await wrapper.vm.$nextTick();
+    expect(dialogError()).toContain("与原名相同");
+
+    setInputValue(input, "内置");
+    pressEnter(input);
+    await wrapper.vm.$nextTick();
+    expect(dialogError()).toContain("不能使用系统目录名");
+
+    setInputValue(input, "已存在目录");
+    pressEnter(input);
+    await wrapper.vm.$nextTick();
+    expect(dialogError()).toContain("已存在");
+
+    expect(renameDir).not.toHaveBeenCalled();
+    expect(dialogEl()).toBeTruthy();
+    expect(wrapper.find(".music-playlist").isVisible()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("目录重命名失败（系统目录）：行内错误 + toast 展示后端原因；Esc 只关弹窗不收起音乐库", async () => {
+    const renameDir = vi.fn(async () => ({ ok: false, error: "系统目录不可重命名" }));
+    mockStore = makeStore({
+      activeDir: null,
+      dirTree: [{ path: "内置", name: "内置", children: [], count: 2, subtreeCount: 2 }],
+      renameDir,
+    });
+    const wrapper = mountComponent();
+    await openFullLibrary(wrapper);
+    await openDirMenuAction(wrapper, "内置", "重命名");
+    const input = dialogInput();
+    expect(input.value).toBe("内置");
+
+    setInputValue(input, "我的内置");
+    pressEnter(input);
+    await flushPromises();
+    await wrapper.vm.$nextTick();
+
+    expect(renameDir).toHaveBeenCalledWith("内置", "我的内置");
+    // 失败不静默：弹窗保留 + 行内错误 + toast，均展示后端原文
+    expect(dialogEl()).toBeTruthy();
+    expect(dialogError()).toContain("系统目录不可重命名");
+    expect(wrapper.find(".music-toast").text()).toContain("重命名失败");
+    expect(wrapper.find(".music-toast").text()).toContain("系统目录不可重命名");
+    expect(wrapper.find(".music-playlist").isVisible()).toBe(true);
+
+    // Esc：只关弹窗，不收起底层音乐库
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await wrapper.vm.$nextTick();
+    expect(dialogEl()).toBeNull();
+    expect(wrapper.find(".music-playlist").isVisible()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("重命名弹窗：内部 pointerdown 不关音乐库；取消按钮/遮罩可关闭且不调用后端；Tab 焦点不跑出弹窗", async () => {
+    const renameDir = vi.fn(async () => ({ ok: true }));
+    mockStore = makeStore({
+      dirTree: [{ path: "导入", name: "导入", children: [], count: 1, subtreeCount: 1 }],
+      renameDir,
+    });
+    const wrapper = mountComponent();
+    await openFullLibrary(wrapper);
+
+    await openDirMenuAction(wrapper, "导入", "重命名");
+    // 在弹窗内部按下：不得当成"面板外按下"关掉底层音乐库
+    dialogInput().dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+    await wrapper.vm.$nextTick();
+    expect(wrapper.find(".music-playlist").isVisible()).toBe(true);
+
+    // Tab 焦点环：「保存」是最后一个可聚焦元素，Tab 回到输入框
+    const saveBtn = [...dialogEl()!.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("保存"),
+    ) as HTMLButtonElement;
+    saveBtn.focus();
+    saveBtn.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+    expect(document.activeElement).toBe(dialogInput());
+
+    // Esc（焦点在输入框内）→ 弹窗内 keydown 关闭弹窗，不调用后端，焦点回到目录行
+    dialogInput().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await wrapper.vm.$nextTick();
+    expect(dialogEl()).toBeNull();
+    expect(renameDir).not.toHaveBeenCalled();
+    expect(wrapper.find(".music-playlist").isVisible()).toBe(true);
+    expect((document.activeElement as HTMLElement | null)?.dataset.dirPath).toBe("导入");
+
+    // 取消按钮：关闭弹窗，不调用后端
+    await openDirMenuAction(wrapper, "导入", "重命名");
+    clickDialogButton("取消");
+    await wrapper.vm.$nextTick();
+    expect(dialogEl()).toBeNull();
+    expect(renameDir).not.toHaveBeenCalled();
+    expect(wrapper.find(".music-playlist").isVisible()).toBe(true);
+
+    // 弹窗内按下、拖到遮罩上松开：click 落在遮罩上也不误关
+    await openDirMenuAction(wrapper, "导入", "重命名");
+    const overlay = document.body.querySelector(".music-dir-dialog-overlay") as HTMLElement;
+    dialogInput().dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+    overlay.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await wrapper.vm.$nextTick();
+    expect(dialogEl()).toBeTruthy();
+
+    // 正常点遮罩（pointerdown + click 都在遮罩上）→ 关闭，且不连带关掉音乐库
+    overlay.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+    overlay.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await wrapper.vm.$nextTick();
+    expect(dialogEl()).toBeNull();
+    expect(renameDir).not.toHaveBeenCalled();
+    expect(wrapper.find(".music-playlist").isVisible()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("目录删除：二次确认说明歌曲归未分类、不删文件；取消不调用；确认后删除并把 activeDir 收敛到「全部」", async () => {
+    const deleteDir = vi.fn(async (path: string) => {
+      expect(path).toBe("导入");
+      // 模拟真实 store 删除后的投影：歌曲归未分类、目录移除、activeDir 复位
+      mockStore.activeDir = null;
+      mockStore.dirTree = [{ path: "喜欢", name: "喜欢", children: [], count: 1, subtreeCount: 1 }];
+      mockStore.filteredSongs = ["a.mp3", "b.mp3", "c.mp3"];
+      return { ok: true };
+    });
+    mockStore = makeStore({
+      playlist: ["a.mp3", "b.mp3", "c.mp3"],
+      filteredSongs: ["a.mp3", "b.mp3"],
+      activeDir: "导入",
+      dirTree: [
+        {
+          path: "导入",
+          name: "导入",
+          children: [{ path: "导入/周杰伦", name: "周杰伦", children: [], count: 2, subtreeCount: 2 }],
+          count: 0,
+          subtreeCount: 5,
+        },
+        { path: "喜欢", name: "喜欢", children: [], count: 1, subtreeCount: 1 },
+      ],
+      deleteDir,
+    });
+    const wrapper = mountComponent();
+    await openFullLibrary(wrapper);
+    expect(wrapper.find(".music-playlist__dir.active").text()).toContain("导入");
+
+    await openDirMenuAction(wrapper, "导入", "删除目录");
+    let dialog = dialogEl();
+    expect(dialog).toBeTruthy();
+    // 文案：含子目录计数、歌曲归未分类、不删文件
+    expect(dialog!.textContent).toContain("共 5 首歌曲");
+    expect(dialog!.textContent).toContain("未分类");
+    expect(dialog!.textContent).toContain("不会删除任何歌曲文件");
+    // 破坏性操作：默认焦点在「取消」，避免误按 Enter 直接删除
+    expect(document.activeElement?.textContent).toContain("取消");
+
+    // 取消：不调用后端，弹窗关闭
+    clickDialogButton("取消");
+    await wrapper.vm.$nextTick();
+    expect(dialogEl()).toBeNull();
+    expect(deleteDir).not.toHaveBeenCalled();
+    expect(wrapper.find(".music-playlist__dir.active").text()).toContain("导入");
+
+    // 再次打开并确认删除
+    await openDirMenuAction(wrapper, "导入", "删除目录");
+    clickDialogButton("确认删除");
+    await flushPromises();
+    await wrapper.vm.$nextTick();
+
+    expect(deleteDir).toHaveBeenCalledWith("导入");
+    expect(dialogEl()).toBeNull();
+    expect(wrapper.find(".music-toast").text()).toContain("已删除目录「导入」");
+    expect(wrapper.find(".music-toast").text()).toContain("5 首歌曲已归入「未分类」");
+    // activeDir 收敛到「全部」：目录树不再有「导入」，选中的是「全部」
+    const active = wrapper.find(".music-playlist__dir.active");
+    expect(active.text()).toContain("全部");
+    expect(wrapper.findAll(".music-playlist__dir").some((d) => d.text().includes("导入"))).toBe(false);
+    // 删除后焦点回到目录树首项「全部」
+    expect(document.activeElement?.textContent).toContain("全部");
+    wrapper.unmount();
+  });
+
+  it("删除空目录：确认文案说明目录为空，成功 toast 不带歌曲迁移数；Esc 取消不调用", async () => {
+    const deleteDir = vi.fn(async () => ({ ok: true }));
+    mockStore = makeStore({
+      dirTree: [
+        { path: "空目录", name: "空目录", children: [], count: 0, subtreeCount: 0 },
+        { path: "喜欢", name: "喜欢", children: [], count: 1, subtreeCount: 1 },
+      ],
+      deleteDir,
+    });
+    const wrapper = mountComponent();
+    await openFullLibrary(wrapper);
+    await openDirMenuAction(wrapper, "空目录", "删除目录");
+    let dialog = dialogEl();
+    expect(dialog).toBeTruthy();
+    expect(dialog!.textContent).toContain("该目录当前没有歌曲");
+    expect(dialog!.textContent).not.toContain("共 0 首");
+    expect(dialog!.textContent).toContain("不会删除任何歌曲文件");
+
+    // Esc 取消：只关弹窗，不删除
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await wrapper.vm.$nextTick();
+    expect(dialogEl()).toBeNull();
+    expect(deleteDir).not.toHaveBeenCalled();
+    expect(wrapper.find(".music-playlist").isVisible()).toBe(true);
+
+    // 确认删除空目录
+    await openDirMenuAction(wrapper, "空目录", "删除目录");
+    clickDialogButton("确认删除");
+    await flushPromises();
+    await wrapper.vm.$nextTick();
+    expect(deleteDir).toHaveBeenCalledWith("空目录");
+    expect(dialogEl()).toBeNull();
+    const toast = wrapper.find(".music-toast").text();
+    expect(toast).toContain("已删除目录「空目录」");
+    expect(toast).not.toContain("归入「未分类」");
+    wrapper.unmount();
+  });
+
+  it("目录删除失败（系统目录）：保留确认弹窗并展示后端错误与 toast，不静默、不改当前目录", async () => {
+    const deleteDir = vi.fn(async () => ({ ok: false, error: "系统目录不可删除" }));
+    mockStore = makeStore({
+      activeDir: "喜欢",
+      dirTree: [
+        { path: "内置", name: "内置", children: [], count: 2, subtreeCount: 2 },
+        { path: "喜欢", name: "喜欢", children: [], count: 1, subtreeCount: 1 },
+      ],
+      deleteDir,
+    });
+    const wrapper = mountComponent();
+    await openFullLibrary(wrapper);
+    await openDirMenuAction(wrapper, "内置", "删除目录");
+    expect(dialogEl()!.textContent).toContain("共 2 首歌曲");
+
+    clickDialogButton("确认删除");
+    await flushPromises();
+    await wrapper.vm.$nextTick();
+
+    expect(deleteDir).toHaveBeenCalledWith("内置");
+    expect(dialogEl()).toBeTruthy();
+    expect(dialogError()).toContain("系统目录不可删除");
+    expect(wrapper.find(".music-toast").text()).toContain("删除失败");
+    expect(wrapper.find(".music-toast").text()).toContain("系统目录不可删除");
+    // 当前目录保持不变、音乐库仍在
+    expect(wrapper.find(".music-playlist__dir.active").text()).toContain("喜欢");
+    expect(wrapper.find(".music-playlist").isVisible()).toBe(true);
+    expect(dialogEl()!.textContent).toContain("删除目录");
     wrapper.unmount();
   });
 });

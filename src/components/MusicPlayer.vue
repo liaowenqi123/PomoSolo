@@ -12,6 +12,7 @@ import { ref, computed, onMounted, onUnmounted, watch, nextTick } from "vue";
 import { useMusicStore } from "@/stores/music";
 import { useSettingsStore } from "@/stores/settings";
 import { useTauriEvent } from "@/api/events";
+import { renameDirPath } from "@/utils/musicLibrary";
 import MusicTagModal from "./MusicTagModal.vue";
 import type {
   MusicReadyPayload,
@@ -406,6 +407,428 @@ async function confirmNewDir() {
   cancelNewDir();
 }
 
+// ===== 目录重命名 / 删除（右键目录行或行内 ⋯ 触发；系统目录由后端拒绝并展示错误） =====
+type DirDialogKind = "rename" | "delete";
+
+/** 目录右键菜单状态（fixed 定位，视口坐标；与歌曲右键菜单互斥） */
+const dirMenu = ref<{ visible: boolean; x: number; y: number; path: string }>({
+  visible: false,
+  x: 0,
+  y: 0,
+  path: "",
+});
+/** 目录菜单 DOM 与打开它的触发元素（键盘 Esc 关闭后归还焦点） */
+const dirMenuRef = ref<HTMLElement | null>(null);
+const dirMenuTriggerEl = ref<HTMLElement | null>(null);
+
+/** 目录弹窗状态：重命名输入 / 删除二次确认共用同一个弹窗壳 */
+const dirDialog = ref<{ kind: DirDialogKind; path: string } | null>(null);
+const dirDialogInput = ref("");
+const dirDialogError = ref("");
+const dirBusy = ref(false);
+const dirDialogInputRef = ref<HTMLInputElement | null>(null);
+const dirDialogCancelRef = ref<HTMLButtonElement | null>(null);
+const dirDialogRootRef = ref<HTMLElement | null>(null);
+/**
+ * 遮罩点击关闭的按下来源：null=无 pointerdown（纯 click 合成事件）、true=按下在遮罩上、
+ * false=按下在弹窗内（拖到遮罩上松开，不应误关）。
+ */
+const dirDialogBackdropDown = ref<boolean | null>(null);
+
+/** 递归查找目录树节点（删除确认文案里的「含子目录共 N 首」用） */
+function findDirNode(
+  nodes: unknown,
+  path: string,
+): { count: number; subtreeCount: number } | null {
+  if (!Array.isArray(nodes)) return null;
+  for (const n of nodes as {
+    path: string;
+    count: number;
+    subtreeCount: number;
+    children: unknown[];
+  }[]) {
+    if (n.path === path) return n;
+    const hit = findDirNode(n.children, path);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/** 当前目录树 + 空目录注册表中的全部路径（重命名重名校验用；含未展开节点） */
+const allDirPaths = computed<Set<string>>(() => {
+  const set = new Set<string>();
+  const walk = (nodes: unknown) => {
+    if (!Array.isArray(nodes)) return;
+    for (const n of nodes as { path: string; children: unknown[] }[]) {
+      if (n.path) set.add(n.path);
+      walk(n.children);
+    }
+  };
+  walk(store.dirTree);
+  for (const p of store.emptyDirs ?? []) if (p) set.add(p);
+  return set;
+});
+
+/** 待删除目录（含子目录）的歌曲数 */
+const dirDialogSubtreeCount = computed(() => {
+  const path = dirDialog.value?.path;
+  if (!path) return 0;
+  return findDirNode(store.dirTree, path)?.subtreeCount ?? 0;
+});
+
+/** 打开目录操作菜单（锚定视口坐标/行内按钮） */
+function placeDirMenu(path: string, x: number, y: number, trigger: HTMLElement | null = null) {
+  closeCtxMenu();
+  const menuW = 220;
+  const menuH = 100;
+  let px = x;
+  let py = y;
+  if (px + menuW > window.innerWidth) px = Math.max(0, window.innerWidth - menuW);
+  if (py + menuH > window.innerHeight) py = Math.max(0, window.innerHeight - menuH);
+  dirMenu.value = { visible: true, x: px, y: py, path };
+  dirMenuTriggerEl.value = trigger;
+  // 打开后把焦点放到第一项：键盘（ContextMenu/Shift+F10/Enter）打开即可用方向键 + Enter 操作
+  void nextTick(() => focusDirMenuItem(0));
+}
+
+function openDirMenu(path: string, e: MouseEvent) {
+  e.preventDefault();
+  e.stopPropagation();
+  // 键盘 ContextMenu 键触发的 contextmenu 可能带 0,0 坐标：退回按行按钮定位
+  if (e.clientX === 0 && e.clientY === 0) {
+    openDirMenuFromElement(path, e.currentTarget as HTMLElement | null);
+    return;
+  }
+  placeDirMenu(path, e.clientX, e.clientY);
+}
+
+function openDirMenuFromElement(path: string, el: HTMLElement | null) {
+  if (!el) {
+    placeDirMenu(path, 160, 120);
+    return;
+  }
+  const rect = el.getBoundingClientRect();
+  const menuW = 220;
+  const x = rect.right + menuW + 8 <= window.innerWidth ? rect.right + 4 : Math.max(0, rect.left - menuW - 4);
+  placeDirMenu(path, x, rect.top, el);
+}
+
+/** 行内 ⋯ 按钮：点击打开菜单（锚在按钮右侧） */
+function openDirMenuFromButton(path: string, e: MouseEvent) {
+  e.preventDefault();
+  e.stopPropagation();
+  openDirMenuFromElement(path, e.currentTarget as HTMLElement | null);
+}
+
+function focusDirMenuItem(index: number) {
+  const root = dirMenuRef.value;
+  if (!root) return;
+  const items = [...root.querySelectorAll<HTMLElement>('button[role="menuitem"]')];
+  if (items.length === 0) return;
+  const safe = ((index % items.length) + items.length) % items.length;
+  items[safe].focus();
+}
+
+/** 关闭目录菜单；restoreFocus=true 时把焦点还给触发按钮/目录行（Esc 路径） */
+function closeDirMenu(restoreFocus = false) {
+  const trigger = dirMenuTriggerEl.value;
+  const path = dirMenu.value.path;
+  dirMenu.value = { visible: false, x: 0, y: 0, path: "" };
+  dirMenuTriggerEl.value = null;
+  if (restoreFocus) {
+    void nextTick(() => {
+      if (trigger && document.contains(trigger)) {
+        trigger.focus();
+        return;
+      }
+      focusDirRow(path || null);
+    });
+  }
+}
+
+/** 目录菜单键盘操作：Esc 关闭并归焦、方向键/Home/End 切换、Enter/Space 执行、Tab 在菜单内循环 */
+function handleDirMenuKeydown(e: KeyboardEvent) {
+  const root = dirMenuRef.value;
+  if (!root) return;
+  if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    closeDirMenu(true);
+    return;
+  }
+  const items = [...root.querySelectorAll<HTMLElement>('button[role="menuitem"]')];
+  if (items.length === 0) return;
+  const active = document.activeElement as HTMLElement | null;
+  const idx = active ? items.indexOf(active) : -1;
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    focusDirMenuItem(idx + 1);
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    focusDirMenuItem(idx < 0 ? items.length - 1 : idx - 1);
+  } else if (e.key === "Home") {
+    e.preventDefault();
+    focusDirMenuItem(0);
+  } else if (e.key === "End") {
+    e.preventDefault();
+    focusDirMenuItem(items.length - 1);
+  } else if (e.key === "Tab") {
+    e.preventDefault();
+    e.stopPropagation();
+    focusDirMenuItem(e.shiftKey ? idx - 1 : idx + 1);
+  } else if (e.key === "Enter" || e.key === " ") {
+    // 不依赖浏览器原生按钮的 Enter/Space 行为，保证键盘路径可预期
+    if (active && root.contains(active) && active.tagName === "BUTTON") {
+      e.preventDefault();
+      e.stopPropagation();
+      active.click();
+    }
+  }
+}
+
+/** 键盘等价于右键：ContextMenu 键 / Shift+F10 聚焦目录行即可打开操作菜单 */
+function handleDirRowKeydown(path: string, e: KeyboardEvent) {
+  if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+    e.preventDefault();
+    e.stopPropagation();
+    openDirMenuFromElement(path, e.currentTarget as HTMLElement | null);
+  }
+}
+
+/** 弹窗关闭后把焦点还给目录行（重命名后按新路径找；删除后回「全部」） */
+function focusDirRow(path: string | null) {
+  const root = document.querySelector(".music-playlist__dirs");
+  if (!root) return;
+  if (path) {
+    const target = [...root.querySelectorAll<HTMLElement>(".music-playlist__dir")].find(
+      (el) => el.dataset.dirPath === path,
+    );
+    if (target) {
+      target.focus();
+      return;
+    }
+  }
+  root.querySelector<HTMLElement>(".music-playlist__dir")?.focus();
+}
+
+function closeDirDialog(focusPath?: string | null) {
+  const dlg = dirDialog.value;
+  if (!dlg) return;
+  dirDialog.value = null;
+  dirDialogInput.value = "";
+  dirDialogError.value = "";
+  dirBusy.value = false;
+  dirDialogBackdropDown.value = null;
+  const target = focusPath === undefined ? dlg.path : focusPath;
+  void nextTick(() => focusDirRow(target));
+}
+
+function cancelDirDialog() {
+  if (dirBusy.value) return;
+  closeDirDialog();
+}
+
+/**
+ * 点遮罩关闭：用 pointerdown 记录「按下是否在遮罩上」，再由 click 收尾。
+ * 纯 click 语义会把「弹窗内按下、拖到遮罩上松开」误判为点遮罩；
+ * 而在 pointerdown 就关闭又会让紧随其后的 click 点穿到底下的音乐库按钮。
+ * 记录按下来源后：按下在弹窗内 → 即使 click 落在遮罩上也不关；按下在遮罩上 → 松开即关。
+ * 没有 pointerdown 的合成 click（测试/辅助技术）仍按点击遮罩处理。
+ */
+function handleDirDialogPointerDown(e: PointerEvent) {
+  dirDialogBackdropDown.value = e.target === e.currentTarget;
+}
+
+function handleDirDialogClick(e: MouseEvent) {
+  const fromBackdrop = e.target === e.currentTarget;
+  if (fromBackdrop && dirDialogBackdropDown.value !== false) cancelDirDialog();
+  dirDialogBackdropDown.value = null;
+}
+
+function startRenameDir(path: string) {
+  if (!path) return;
+  closeDirMenu();
+  dirDialogError.value = "";
+  dirDialogInput.value = shortPath(path);
+  dirBusy.value = false;
+  dirDialogBackdropDown.value = null;
+  dirDialog.value = { kind: "rename", path };
+  void nextTick(() => {
+    const el = dirDialogInputRef.value;
+    el?.focus();
+    el?.select();
+  });
+}
+
+function startDeleteDir(path: string) {
+  if (!path) return;
+  closeDirMenu();
+  dirDialogError.value = "";
+  dirBusy.value = false;
+  dirDialogBackdropDown.value = null;
+  dirDialog.value = { kind: "delete", path };
+  // 破坏性操作默认焦点落在「取消」，避免误按 Enter 直接删除
+  void nextTick(() => dirDialogCancelRef.value?.focus());
+}
+
+/** 与后端 audio_player::is_system_dir 对齐：内置 / 下载 / 喜欢 / 以「传输」结尾 */
+function isSystemDirPath(path: string): boolean {
+  return path === "内置" || path === "下载" || path === "喜欢" || path.endsWith("传输");
+}
+
+/**
+ * 重命名输入校验：空 / 超长 / 含 `/`（只允许重命名一级）/ 原名 / 系统目录名 / 重名。
+ * 其它非法字符与系统目录（操作对象）限制交给后端兜底，失败时把后端错误原样展示。
+ */
+function validateRenameDir(name: string, oldPath: string): string {
+  if (!name) return "目录名不能为空";
+  if (name.length > 24) return "目录名最多 24 个字";
+  if (name.includes("/")) return "目录名不能包含 /（一次只重命名一级）";
+  if (name === shortPath(oldPath)) return "新名称与原名相同";
+  const newPath = renameDirPath(oldPath, name);
+  // 目标名撞到系统目录（空的内置/下载/喜欢尚未出现在树里时也要拦）：否则改完就再也改名/删除不了
+  if (isSystemDirPath(newPath)) return "不能使用系统目录名（内置 / 下载 / 喜欢 / *传输）";
+  if (allDirPaths.value.has(newPath)) return `目录「${newPath}」已存在`;
+  return "";
+}
+
+function handleRenameInputKeydown(e: KeyboardEvent) {
+  // 中文输入法组词时的 Enter 用于上屏，不触发保存
+  if (e.key !== "Enter" || e.isComposing) return;
+  e.preventDefault();
+  e.stopPropagation();
+  void confirmRenameDir();
+}
+
+/** 弹窗内 Esc 关闭、Tab 焦点环（不跑到底层音乐库） */
+function handleDirDialogKeydown(e: KeyboardEvent) {
+  if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    cancelDirDialog();
+    return;
+  }
+  if (e.key !== "Tab") return;
+  const root = dirDialogRootRef.value;
+  if (!root) return;
+  const focusables = [
+    ...root.querySelectorAll<HTMLElement>("button:not([disabled]), input:not([disabled])"),
+  ];
+  if (focusables.length === 0) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  if (e.shiftKey) {
+    if (active === first || !root.contains(active)) {
+      e.preventDefault();
+      last.focus();
+    }
+  } else if (active === last || !root.contains(active)) {
+    e.preventDefault();
+    first.focus();
+  }
+}
+
+/** 重命名成功后把展开集合里的旧路径映射到新路径（子树不因改名而收起） */
+function remapExpandedDirs(oldPath: string, newPath: string) {
+  const prefix = `${oldPath}/`;
+  let changed = false;
+  const next = new Set<string>();
+  for (const p of expandedDirs.value) {
+    if (p === oldPath) {
+      next.add(newPath);
+      changed = true;
+    } else if (p.startsWith(prefix)) {
+      next.add(`${newPath}${p.slice(oldPath.length)}`);
+      changed = true;
+    } else {
+      next.add(p);
+    }
+  }
+  if (changed) expandedDirs.value = next;
+}
+
+/** 删除成功后清理展开集合里的旧路径（含子目录） */
+function pruneExpandedDirs(path: string) {
+  const prefix = `${path}/`;
+  const next = new Set<string>();
+  let changed = false;
+  for (const p of expandedDirs.value) {
+    if (p === path || p.startsWith(prefix)) {
+      changed = true;
+      continue;
+    }
+    next.add(p);
+  }
+  if (changed) expandedDirs.value = next;
+}
+
+async function confirmRenameDir() {
+  const dlg = dirDialog.value;
+  if (!dlg || dlg.kind !== "rename" || dirBusy.value) return;
+  const name = dirDialogInput.value.trim();
+  const validation = validateRenameDir(name, dlg.path);
+  if (validation) {
+    dirDialogError.value = validation;
+    return;
+  }
+  dirDialogError.value = "";
+  dirBusy.value = true;
+  const oldPath = dlg.path;
+  try {
+    const result = await store.renameDir(oldPath, name);
+    if (!result?.ok) {
+      const msg = result?.error || "重命名失败";
+      dirDialogError.value = msg;
+      showToast(`重命名失败：${msg}`);
+      return;
+    }
+    const newPath = renameDirPath(oldPath, name);
+    remapExpandedDirs(oldPath, newPath);
+    closeDirDialog(newPath);
+    showToast(`已重命名为「${newPath}」`);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    const reason = msg || "重命名失败";
+    dirDialogError.value = reason;
+    showToast(`重命名失败：${reason}`);
+  } finally {
+    dirBusy.value = false;
+  }
+}
+
+async function confirmDeleteDir() {
+  const dlg = dirDialog.value;
+  if (!dlg || dlg.kind !== "delete" || dirBusy.value) return;
+  const path = dlg.path;
+  const affected = dirDialogSubtreeCount.value;
+  dirDialogError.value = "";
+  dirBusy.value = true;
+  try {
+    const result = await store.deleteDir(path);
+    if (!result?.ok) {
+      const msg = result?.error || "删除目录失败";
+      dirDialogError.value = msg;
+      showToast(`删除失败：${msg}`);
+      return;
+    }
+    pruneExpandedDirs(path);
+    closeDirDialog(null);
+    showToast(
+      affected > 0
+        ? `已删除目录「${path}」，${affected} 首歌曲已归入「未分类」`
+        : `已删除目录「${path}」`,
+    );
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    const reason = msg || "删除目录失败";
+    dirDialogError.value = reason;
+    showToast(`删除失败：${reason}`);
+  } finally {
+    dirBusy.value = false;
+  }
+}
+
 /** 目录树扁平化（展开节点递归），用于渲染缩进行 */
 const flatDirs = computed(() => {
   const rows: {
@@ -471,7 +894,7 @@ function tagChipStyle(tag: string): Record<string, string> {
 
 /** 目录行缩进（按深度） */
 function depthPadding(depth: number): string {
-  return `${10 + depth * 14}px`;
+  return `${6 + depth * 10}px`;
 }
 
 /** 批量标签草稿切换 */
@@ -519,6 +942,7 @@ const ctxMenuTagOpen = ref(false);
 
 function openCtxMenu(song: string, e: MouseEvent) {
   e.preventDefault();
+  closeDirMenu();
   // 右键点击的行若不在当前选择中，则单选它（后续菜单操作作用于整个选择集，Windows 风格）
   if (!store.selection.has(song)) store.replaceSelection([song]);
   // 锚定鼠标位置：下方空间足够 → 向下展开；不够 → 向上展开（原生右键菜单手感）
@@ -943,11 +1367,27 @@ function handleGlobalPointerDown(e: MouseEvent) {
   const target = e.target as HTMLElement;
 
   /*
+   * 目录重命名 / 删除弹窗是独立的顶层弹层（Teleport 到 body，不在 .music-playlist 内）：
+   * 打开期间点弹窗内部（输入/按钮）或遮罩都由弹窗自己处理，不得被当成
+   * "面板外部按下"而关掉底层音乐库（参考 MusicTagModal 的处理）。
+   */
+  if (dirDialog.value) return;
+
+  /*
    * 标签弹窗是独立最上层弹层（渲染在 .music-player 根下、不在 .music-playlist 内）：
    * 打开期间点弹窗内部（选标签/输入）不得被当成"面板外部按下"而关掉底层音乐库；
    * 点遮罩则由弹窗自己的 click 处理关闭弹窗，底层库保持原样。
    */
   if (tagModalVisible.value) return;
+
+  /*
+   * 目录右键菜单同样 Teleport 到 body：在菜单内按下时直接返回，否则下面
+   * "面板外按下即关"会把整个展开的音乐库一起关掉（与歌曲右键菜单同一坑）。
+   */
+  if (dirMenu.value.visible) {
+    if (target.closest(".music-playlist__dir-ctxmenu")) return;
+    closeDirMenu();
+  }
 
   /*
    * 右键菜单在 body 下（Teleport），不在 .music-playlist 内。
@@ -978,9 +1418,12 @@ function handleGlobalPointerDown(e: MouseEvent) {
 /** Esc 关闭弹层（第二种零瞄准退出方式） */
 function handleGlobalKeydown(e: KeyboardEvent) {
   if (e.key !== "Escape") return;
+  // 目录重命名/删除弹窗打开：Esc 只关弹窗（弹窗内处理会 stopPropagation；这里兜底）
+  if (dirDialog.value) { cancelDirDialog(); return; }
   // 标签弹窗打开时 Esc 只关弹窗（弹窗自己在 document 捕获阶段处理并停止冒泡）；
   // 这里再兜一层，避免底层音乐库被同一按键误收起/关闭。
   if (tagModalVisible.value) return;
+  if (dirMenu.value.visible) { closeDirMenu(true); return; }
   if (ctxMenu.value.visible) { closeCtxMenu(); return; }
   if (isPlaylistOpen.value) {
     // 全屏时先收回紧凑模式；再按一次才关闭 —— 与「← 返回」语义一致
@@ -1369,7 +1812,12 @@ if (typeof document !== "undefined") {
               <button class="music-playlist__newdir-btn" title="取消" @click="cancelNewDir">✕</button>
             </div>
             <div v-if="newDirError" class="music-playlist__newdir-error">{{ newDirError }}</div>
-            <div v-for="row in flatDirs" :key="row.path" class="music-playlist__dir-row">
+            <div
+              v-for="row in flatDirs"
+              :key="row.path"
+              class="music-playlist__dir-row"
+              @contextmenu.prevent="openDirMenu(row.path, $event)"
+            >
               <span
                 v-if="row.hasChildren"
                 class="music-playlist__dir-caret"
@@ -1380,9 +1828,25 @@ if (typeof document !== "undefined") {
                 class="music-playlist__dir"
                 :class="{ active: store.activeDir === row.path }"
                 :style="{ paddingLeft: depthPadding(row.depth) }"
-                :title="`${row.name}：本目录 ${row.directCount} 首，含子目录 ${row.subtreeCount} 首`"
+                :title="`${row.name}：本目录 ${row.directCount} 首，含子目录 ${row.subtreeCount} 首；右键可重命名/删除`"
+                :data-dir-path="row.path"
                 @click="store.toggleDir(row.path)"
-              >📁 {{ row.name }} <span class="music-playlist__dir-count">{{ row.count }} 首</span></button>
+                @keydown="handleDirRowKeydown(row.path, $event)"
+              >
+                <span class="music-playlist__dir-name">📁 {{ row.name }}</span>
+                <span class="music-playlist__dir-count">{{ row.count }} 首</span>
+              </button>
+              <button
+                class="music-playlist__dir-more"
+                type="button"
+                :title="`重命名或删除目录「${row.name}」`"
+                :aria-label="`重命名或删除目录「${row.name}」`"
+                aria-haspopup="menu"
+                :aria-expanded="dirMenu.visible && dirMenu.path === row.path"
+                :data-dir-more="row.path"
+                @click.stop="openDirMenuFromButton(row.path, $event)"
+                @keydown="handleDirRowKeydown(row.path, $event)"
+              >⋯</button>
             </div>
           </aside>
 
@@ -1578,6 +2042,107 @@ if (typeof document !== "undefined") {
         <button class="danger" @click="ctxDelete()">
           {{ confirmDeleteSelection ? "确认删除？" : "🗑 删除所选" }}
         </button>
+      </div>
+    </Teleport>
+
+    <!-- 目录操作菜单（Teleport 到 body；右键目录行与行内 ⋯ 共用；只操作单个目录，不涉及歌曲选择集） -->
+    <Teleport to="body">
+      <div
+        v-if="dirMenu.visible"
+        ref="dirMenuRef"
+        class="music-playlist__ctxmenu music-playlist__dir-ctxmenu"
+        :style="{ left: dirMenu.x + 'px', top: dirMenu.y + 'px' }"
+        role="menu"
+        aria-label="目录操作"
+        :data-dir-menu-path="dirMenu.path"
+        @click.stop
+        @contextmenu.prevent
+        @keydown="handleDirMenuKeydown"
+      >
+        <div class="music-playlist__dir-ctxmenu-head" :title="dirMenu.path">📁 {{ dirMenu.path }}</div>
+        <button type="button" role="menuitem" @click="startRenameDir(dirMenu.path)">✏️ 重命名…</button>
+        <button type="button" role="menuitem" class="danger" @click="startDeleteDir(dirMenu.path)">🗑 删除目录…</button>
+      </div>
+    </Teleport>
+
+    <!--
+      目录重命名 / 删除确认弹窗：Teleport 到 body。
+      不放在 .music-player 内：它是 position:absolute + transform 的层叠上下文（z-index 200），
+      而全窗音乐库 sheet 在 .container 下（z-index 1000）——放在里面会被 sheet 盖住。
+    -->
+    <Teleport to="body">
+      <div
+        v-if="dirDialog"
+        class="app-modal-overlay music-dir-dialog-overlay"
+        @pointerdown="handleDirDialogPointerDown"
+        @click="handleDirDialogClick"
+        @keydown="handleDirDialogKeydown"
+      >
+        <div
+          ref="dirDialogRootRef"
+          class="music-dir-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="music-dir-dialog-title"
+        >
+          <h3
+            id="music-dir-dialog-title"
+            class="music-dir-dialog__title"
+            :class="{ 'music-dir-dialog__title--danger': dirDialog.kind === 'delete' }"
+          >{{ dirDialog.kind === "rename" ? "重命名目录" : "删除目录" }}</h3>
+          <template v-if="dirDialog.kind === 'rename'">
+            <p class="music-dir-dialog__target" :title="dirDialog.path">当前目录：📁 {{ dirDialog.path }}</p>
+            <label class="music-dir-dialog__label" for="music-dir-rename-input">新名称</label>
+            <input
+              id="music-dir-rename-input"
+              ref="dirDialogInputRef"
+              v-model="dirDialogInput"
+              class="music-dir-dialog__input"
+              type="text"
+              maxlength="24"
+              autocomplete="off"
+              placeholder="目录名（最多 24 个字）"
+              :disabled="dirBusy"
+              @input="dirDialogError = ''"
+              @keydown="handleRenameInputKeydown"
+            />
+            <div v-if="dirDialogError" class="music-dir-dialog__error" role="alert">{{ dirDialogError }}</div>
+            <p class="music-dir-dialog__hint">Enter 保存，Esc 取消；子目录与歌曲归属会一起更新。</p>
+            <div class="music-dir-dialog__actions">
+              <button type="button" class="music-dir-dialog__btn" :disabled="dirBusy" @click="cancelDirDialog">取消</button>
+              <button
+                type="button"
+                class="music-dir-dialog__btn music-dir-dialog__btn--primary"
+                :disabled="dirBusy"
+                @click="confirmRenameDir"
+              >{{ dirBusy ? "保存中…" : "保存" }}</button>
+            </div>
+          </template>
+          <template v-else>
+            <p class="music-dir-dialog__target" :title="dirDialog.path">确定删除目录「{{ dirDialog.path }}」吗？</p>
+            <p class="music-dir-dialog__desc">
+              <template v-if="dirDialogSubtreeCount > 0">该目录（含子目录）共 {{ dirDialogSubtreeCount }} 首歌曲，删除后歌曲归「未分类」；</template>
+              <template v-else>该目录当前没有歌曲；</template>
+              只移除目录归属，<b>不会删除任何歌曲文件</b>。
+            </p>
+            <div v-if="dirDialogError" class="music-dir-dialog__error" role="alert">{{ dirDialogError }}</div>
+            <div class="music-dir-dialog__actions">
+              <button
+                ref="dirDialogCancelRef"
+                type="button"
+                class="music-dir-dialog__btn"
+                :disabled="dirBusy"
+                @click="cancelDirDialog"
+              >取消</button>
+              <button
+                type="button"
+                class="music-dir-dialog__btn music-dir-dialog__btn--danger"
+                :disabled="dirBusy"
+                @click="confirmDeleteDir"
+              >{{ dirBusy ? "删除中…" : "确认删除" }}</button>
+            </div>
+          </template>
+        </div>
       </div>
     </Teleport>
 
@@ -2735,10 +3300,11 @@ if (typeof document !== "undefined") {
   flex-shrink: 0;
 }
 
-/* 左栏：目录树。固定宽 150px，占满主体高度、自己滚动。
+/* 左栏：目录树。固定宽 158px，占满主体高度、自己滚动。
    原来它是主体里的一个"行"（max-height:112px），会把歌单挤到只剩 2-3 行。 */
 .music-playlist__dirs {
-  flex: 0 0 150px;
+  /* 158px：比旧版宽 8px，给行尾 ⋯ 入口与「N 首」计数留位，避免深层目录名/计数被裁 */
+  flex: 0 0 158px;
   min-height: 0;
   overflow-y: auto;
   padding: 8px 6px;
@@ -2750,6 +3316,74 @@ if (typeof document !== "undefined") {
   display: flex;
   align-items: center;
   gap: 2px;
+  position: relative;
+}
+
+/*
+ * 目录行内操作入口（⋯）：绝对定位在行尾，不占目录名宽度。
+ * - 桌面鼠标：悬停/聚焦目录行时显形，同时隐藏行尾的「N 首」计数（避免叠字）；
+ *   平时保持 pointer-events:auto，真实点击 / 自动化命中测试都能点到。
+ * - 无 hover 设备（手机 / 平板 / 触屏）：⋯ 常显，并给目录按钮留出右侧内边距，
+ *   计数不被压住。
+ * - 键盘：Tab 聚焦时由 :focus-within 显形，可继续 Tab 到 ⋯ 按钮。
+ */
+.music-playlist__dir-more {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 26px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.music-playlist__dir-row:hover .music-playlist__dir-more,
+.music-playlist__dir-row:focus-within .music-playlist__dir-more {
+  opacity: 1;
+}
+
+.music-playlist__dir-more:hover {
+  background: rgba(233, 69, 96, 0.35);
+  color: #fff;
+}
+
+.music-playlist__dir-more:focus-visible {
+  opacity: 1;
+  background: rgba(233, 69, 96, 0.35);
+  color: #fff;
+  outline: 2px solid rgba(255, 255, 255, 0.7);
+  outline-offset: 1px;
+}
+
+/* 有 hover 的设备：⋯ 出现时把行尾的计数藏起来，避免和按钮叠在一起（位置不抖动） */
+@media (hover: hover) {
+  .music-playlist__dir-row:hover .music-playlist__dir-count,
+  .music-playlist__dir-row:focus-within .music-playlist__dir-count {
+    visibility: hidden;
+  }
+}
+
+/*
+ * 无 hover 能力的设备（手机 / 平板 / 触屏）：⋯ 常显，并给目录按钮留出右侧内边距，
+ * 避免压住「N 首」计数。窗口有鼠标的混合设备按 hover 分支走悬停显形（触屏点按也会触发 :hover）。
+ * 不用 any-pointer:coarse：带触摸屏的桌面机会误判成触屏，导致目录行一直挤着 ⋯。
+ */
+@media (hover: none) {
+  .music-playlist__dir-more {
+    opacity: 1;
+  }
+  .music-playlist__dir-row .music-playlist__dir {
+    padding-right: 28px;
+  }
 }
 
 .music-playlist__dir-caret {
@@ -2773,7 +3407,7 @@ if (typeof document !== "undefined") {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 4px 8px;
+  padding: 4px 6px;
   border-radius: 6px;
   background: none;
   border: 1px solid transparent;
@@ -2800,11 +3434,21 @@ if (typeof document !== "undefined") {
   font-weight: 600;
 }
 
+/* 目录名单独成项：放不下时只裁名字（省略号），不裁「N 首」计数 */
+.music-playlist__dir-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .music-playlist__dir-count {
   font-size: 10px;
   color: rgba(255, 255, 255, 0.45);
   font-variant-numeric: tabular-nums;
   margin-left: auto;
+  flex-shrink: 0;
 }
 
 /* 新建目录入口 / 内联输入 */
@@ -3353,6 +3997,189 @@ if (typeof document !== "undefined") {
   border-top: 1px solid rgba(255, 255, 255, 0.1);
   margin-top: 2px;
   padding-top: 2px;
+}
+
+/* 目录操作菜单：头部显示完整目录路径；路径过长时省略，不撑破视口 */
+.music-playlist__dir-ctxmenu {
+  min-width: 180px;
+  max-width: 240px;
+}
+
+.music-playlist__dir-ctxmenu-head {
+  padding: 5px 10px 7px;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.6);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  margin-bottom: 3px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.music-playlist__dir-ctxmenu button:focus-visible {
+  background: rgba(233, 69, 96, 0.28);
+  color: #fff;
+  outline: 2px solid rgba(255, 255, 255, 0.65);
+  outline-offset: -2px;
+}
+
+/* ============ 目录重命名 / 删除确认弹窗 ============ */
+/*
+ * 弹窗 Teleport 到 body：全窗音乐库 sheet 在 .container 下（z-index 1000），
+ * 而 .music-player 自带层叠上下文（z-index 200），弹窗若留在播放器内会被 sheet 盖住。
+ * 层级用 --z-modal-top（与 MusicTagModal 同级最高层），盖住窗口 chrome 与 sheet。
+ */
+.music-dir-dialog-overlay {
+  position: fixed;
+  z-index: var(--z-modal-top);
+}
+
+.music-dir-dialog {
+  width: 340px;
+  max-width: 100%;
+  box-sizing: border-box;
+  background: linear-gradient(135deg, rgba(50, 50, 70, 0.99), rgba(40, 40, 60, 0.99));
+  border-radius: 20px;
+  padding: 20px 22px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5), 0 8px 24px rgba(0, 0, 0, 0.3);
+  color: #fff;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.music-dir-dialog__title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  color: #ff8a8a;
+}
+
+.music-dir-dialog__title--danger {
+  color: #ff9b9b;
+}
+
+.music-dir-dialog__target {
+  margin: 0;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.88);
+  line-height: 1.5;
+  word-break: break-all;
+}
+
+.music-dir-dialog__label {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.6);
+  margin-bottom: -4px;
+}
+
+.music-dir-dialog__input {
+  width: 100%;
+  box-sizing: border-box;
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 10px;
+  padding: 9px 12px;
+  font-size: 14px;
+  color: #fff;
+  outline: none;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.music-dir-dialog__input::placeholder {
+  color: rgba(255, 255, 255, 0.45);
+}
+
+.music-dir-dialog__input:focus {
+  border-color: rgba(255, 255, 255, 0.55);
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.music-dir-dialog__input:disabled {
+  opacity: 0.6;
+}
+
+.music-dir-dialog__desc {
+  margin: 0;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.85);
+  line-height: 1.65;
+}
+
+.music-dir-dialog__desc b {
+  color: #ffd0d6;
+  font-weight: 600;
+}
+
+.music-dir-dialog__error {
+  font-size: 12px;
+  color: #ff8a8a;
+  line-height: 1.5;
+  word-break: break-all;
+}
+
+.music-dir-dialog__hint {
+  margin: 0;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.5);
+  line-height: 1.5;
+}
+
+.music-dir-dialog__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.music-dir-dialog__btn {
+  min-width: 72px;
+  min-height: 32px;
+  padding: 7px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.85);
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.music-dir-dialog__btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.18);
+  color: #fff;
+}
+
+.music-dir-dialog__btn:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.7);
+  outline-offset: 1px;
+}
+
+.music-dir-dialog__btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.music-dir-dialog__btn--primary {
+  background: rgba(233, 69, 96, 0.9);
+  border-color: transparent;
+  color: #fff;
+  font-weight: 600;
+}
+
+.music-dir-dialog__btn--primary:hover:not(:disabled) {
+  background: #e94560;
+}
+
+.music-dir-dialog__btn--danger {
+  background: rgba(233, 69, 96, 0.8);
+  border-color: transparent;
+  color: #fff;
+  font-weight: 600;
+}
+
+.music-dir-dialog__btn--danger:hover:not(:disabled) {
+  background: #e94560;
 }
 
 /* ============ Toast 提示 ============ */
