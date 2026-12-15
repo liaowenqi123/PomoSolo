@@ -20,11 +20,14 @@
 >   reverse 重试前先 `abort + begin` 重置已收片序号，避免第一片被顺序校验拒绝。
 > - **Beta 门禁**：`update_seed_download_begin/finish` 与 HTTP 下载一致，接收 `allowBeta` 并走
 >   `validate_target_version`，P2P 路径不能绕过「未开启 Beta 时拒绝预发布版本」。
+> - **HTTP 下载上限**：更新包 HTTP 下载累计字节上限 200MB（与种子下载一致）；`Content-Length`
+>   声明超限或流式累计超限都会中止并报错（`update_download_exceeds_limit`），防止被控更新源/
+>   异常响应无限制写盘。超限错误走 `update-status: error`，不触发自动重试。
 > - **本地安装包**：仍支持任意版本，但执行前必须验签——签名依次取自本机 `installers/latest.json`
 >   （版本匹配）→ 同目录 `<exe>.sig` → GitHub `releases/download/v<version>/latest.json`
 >   （校验 version 与 url basename；GitHub 取签走系统代理）；命名不符或拿不到签名即拒绝，不再静默执行未签名 exe。
 >   浏览器重复下载产生的 `PomoSolo_<ver>_x64-setup (1).exe` 可正确提取版本，验签仍以 trusted comment 的 file 为准。
-> - **残留风险**：验签→spawn 之间本地同用户 TOCTOU；HTTP 下载尚无大小上限、GitHub 源仍走系统代理；
+> - **残留风险**：验签→spawn 之间本地同用户 TOCTOU；GitHub 源仍走系统代理；
 >   在线校验依赖对应 tag 发布了 latest.json（旧 tag 需同目录 `.sig`）。
 >
 > ⚠️ **插件 endpoints 必须只含 https（v4.5.16 闪退修复）**：`tauri-plugin-updater` 仍注册在 `lib.rs` 但完全不参与

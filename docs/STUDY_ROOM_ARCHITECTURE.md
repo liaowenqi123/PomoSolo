@@ -816,3 +816,38 @@ _maybe_wait_all(room_id, song_id)
 > ⚠️ 一处**仍未真机验证**的相邻风险：`music.ts:1084` 的 `finalizeTransfer` 在
 > `wait_all` 下下载完**直接 return、不播放**，专等 `songs_ready`。现在该消息会到达了，
 > 但"DJ 切换传歌方案/中途改模式"等边界仍未用真实应用验证过。
+
+### 9. 掉线自愈 / `room:closed` / 专注状态（2026-12 修复）
+
+#### 9.1 收到 `room:closed`
+
+- 服务端删除房间时对每个在线成员 `send_to_user({ type: "room:closed", room_id })`；客户端此前忽略该消息，导致停留在房间、心跳继续。
+- 现在 `StudyRoom.vue` 处理 `room:closed`：只处理当前房间的广播（忽略旧房间迟到事件）；停止心跳/刷新/在场检查与待触发重连，清空当前房间/成员/排名/密码，关闭同步听歌，回到主视图并 toast「自习室已被房主解散，已退出」。
+- 房主自己点删除时由 `handleDelete` 统一收尾（忽略随之而来的 `room:closed`，避免重复提示）；若删除请求进行中收到 `room:closed`（即使 HTTP 响应失败）也视为房间已删。
+- 面板关闭期间收到 `room:closed` 时先缓存提示，重新打开面板时展示；不会在关闭期间继续重连。
+
+#### 9.2 成员快照与掉线自愈
+
+- 服务器没有独立 REST 成员接口；`room:join` 与每 30s 校准会推送 `room:members`，Rust `ws.rs` 的 `event_buffer` 会保留推送。
+- `study_room_get_members` 不再恒返回空数组，也不再每次发 `presence:update{status:"idle"}`；现返回 `event_buffer` 中最近一次 `room:members` 快照（兼容 camelCase / snake_case，保留可选 `status` / `todayMinutes`）。创建/加入/离开/删房时会清理旧快照，避免切房串台。
+- 打开面板时的在场检查（`checkRoomPresence`）：成员快照非空但不含自己 → rejoin；快照为空或 `needsRejoin`（WS 曾断开）→ 主动 `room:join` 探活/恢复成员关系（房间已删/密码已变更则退出房间视图）。心跳/刷新路径触发 `autoReconnect` 时不被 60s 冷却阻塞（冷却只抑制重复 toast），成功后重置冷却；自动 rejoin 复用当前房间的加入密码。
+- WS 断开时，PWA 被同账号新连接踢下线（`kicked` / close 4001）会直接退出房间，不再 rejoin 造成双端互踢；桌面 `ws-disconnected` 无 payload 时按普通断开处理。
+- 收到含自己的 `room:members` 快照会取消待触发的重连；`room:member_status` 同时把该成员标记在线；`room:member_joined` 以本地计时器状态初始化自己的状态。
+
+#### 9.3 专注状态上报
+
+- `study_room_update_status(roomId, status?)`：不传 `status` → 发送 `ping`（只保持连接，不改服务端状态）；传 `status` → 发送 `presence:update { room_id, status }`（Rust 端把未知值收敛为 `idle`）。
+- 前端映射：计时器 running + 工作 → `focusing`；running + 休息 → `short_break`；其余 → `idle`。进入房间、计时器状态变化（面板关闭也保持上报）、rejoin 成功后都会上报。
+- `get_members` 不再每 15s 发 idle；成员行时长由今日排行榜（`room:leaderboard`，按用户名合并 `todayMinutes`）补齐，避免成员行恒 0。
+- `mergeMembers` 在快照缺 `status` 时保留已知状态（自己的以本地计时器为准），避免每 30s 校准广播把徽标清掉。
+
+#### 9.4 仍需服务器补充的字段/能力
+
+| 项 | 现状 | 建议 |
+|---|---|---|
+| `room:members` 成员字段 | 仅 `{ userId, username, online }` | 增加 `status`（`idle/focusing/short_break/long_break`）与 `todayMinutes`，让快照本身完整；客户端目前靠 `room:member_status` + 排行榜补齐，重开面板/丢事件时可能短暂缺失 |
+| `room:members` 关联房间 | 事件不带 `room_id` | 已在客户端切房/退出时清快照；若服务端补 `room_id` 可进一步防跨房串台（需兼容旧客户端） |
+| 成员离线状态 | 只给有连接的成员；离线成员在成员表中不出现 | 若产品要展示离线成员，需持久化成员关系并返回 `online:false` |
+| `room:closed` 重试/拉取 | 仅一次定向推送；HTTP 删除失败或推送丢失时依赖 rejoin 探活 | 保持现有 `room:join` 房间不存在报错，客户端已据此退出 |
+
+> **客户端差异（待跟进）**：以上自愈/专注状态行为已落实到桌面端（Rust 命令 + `StudyRoom.vue`）。PWA 专属 shim `src/pwa/tauri/commands/studyRoom.ts` 仍保持旧行为：`getMembers` 发 `presence:update{status:"idle"}` 并返回空数组、`updateStatus` 只发 `ping`；PWA 端的掉线自愈与 `focusing/short_break` 上报需后续同步（PWA 能力边界见 `src/pwa/README.md`）。

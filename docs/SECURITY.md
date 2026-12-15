@@ -422,7 +422,7 @@ PomoSolo 支持两种 API 模式：
 ### 7.5 网络层
 
 - 已从 Supabase 迁移至自建服务器：access token（JWT，15 分钟）+ refresh token（30 天滚动），过期自动续期；refresh token 存储于服务端 `sessions` 表，登出即失效
-- `SERVER_URL` 已切换 HTTPS（`https://api.pomogrow.top`），JWT 通过 WS query 传递（`wss://api.pomogrow.top/ws`）
+- `SERVER_URL` 已切换 HTTPS（`https://api.pomogrow.top`），JWT 通过 WS query 传递（`wss://api.pomogrow.top/ws`）；服务端 `log_message` 已丢弃 query、token 不再入日志（§7.8），历史日志中的 token 不会自动清除
 - DeepSeek API 调用走 HTTPS，但无证书 pinning（标准 `reqwest` 默认信任系统证书）
 
 ### 7.6 进程层
@@ -433,12 +433,48 @@ PomoSolo 支持两种 API 模式：
 
 ### 7.7 更新与 P2P 传输链路
 
-- **更新验签**：Ed25519 主签名 + minisign `trusted comment` / global signature + `file:` 版本绑定；下载/种子/本地安装均要求目标版本 `is_newer(current)`（防降级/重放）。详见 `docs/AUTO_UPDATE_DESIGN.md`。
+- **更新验签**：Ed25519 主签名 + minisign `trusted comment` / global signature + `file:` 版本绑定；HTTP 下载/种子要求目标版本 `is_newer(current)`（防降级/重放）；本地安装包保持任意版本语义但必须验签。详见 `docs/AUTO_UPDATE_DESIGN.md`。
 - **本地安装包**：保持任意版本覆盖安装语义，但必须从本机 latest.json / 同目录 `.sig` / GitHub 对应 tag latest.json 取得签名并通过版本绑定验签；无签名即拒绝。
 - **种子下载**：分片大小/累计/总片数/index 顺序均设上限；超限即失败并清理临时文件；前端并发分片按顺序串行 invoke；reverse 重试前 abort+begin 重置会话；begin/finish 与 HTTP 下载共享 Beta 门禁。
+- **HTTP 下载上限**：更新包 HTTP 下载设累计字节上限（200MB，与种子下载一致）；`Content-Length` 声明超限或流式累计超限都会中止并报错，避免被控更新源/异常响应无限制写盘。
 - **P2P 信令**：`p2p_signal` 的 payload 不可覆盖 `type` / `id` / `to_user_id`（`ws::build_message` 最后写入保留字段），防止伪造消息类型或改投目标。
 - **数据与边界**：`data.json` / `settings.json` / `garden_data.json` 解析失败时先把原文件备份为 `<file>.corrupt.bak` 再回退默认值；WS 请求发送失败/超时/通道关闭会清理 `pending`；`room_id` 拼 URL 前做路径段编码并拒绝 `.`/`..`；前台 DeepSeek 调用 10s 超时。
-- **残留风险**：验签→启动安装器之间存在本地同用户 TOCTOU；HTTP 下载无大小上限；同步听歌/P2P 的服务器侧权限校验仍在线上服务端（客户端无法单独兜底，见服务器部门待办）；本地安装包整文件读入内存（约 18–40MB）；旧 tag 无 `latest.json`/`.sig` 时本地安装会被拒绝（安全取舍）。
+- **残留风险**：验签→启动安装器之间存在本地同用户 TOCTOU；本地安装包整文件读入内存（约 18–40MB）；旧 tag 无 `latest.json`/`.sig` 时本地安装会被拒绝（安全取舍）；在线校验依赖对应 tag 已发布 `latest.json`。服务端权限校验见 §7.8，已发布客户端的残留见 §7.9。
+
+### 7.8 服务器侧权限与协议边界（2026-12 P0 已部署）
+
+服务端 P0 补丁已部署（`server-planning/ws_server.py` + 线上 `server.py` 的 `log_message` 脱敏）。客户端不能替代服务端校验，以下边界以服务端为准：
+
+- **成员资格**：房间/聊天/番茄完成/音乐控制等入口先校验「连接所在房间存在且用户是成员」；`presence:update` 不能隐式加入或切换到未加入的房间，`room:pomo_done` 只信连接实际房间；`room:leave` 忽略客户端传来的 `room_id`。
+- **presence 空 room 语义**：`presence:update` **显式携带 `room_id: null/""`** 才视为离开当前房（离开者是 DJ 时清 DJ 并广播 `music:dj_changed`）；不带 `room_id` 键仍保持原房。`room:join` 校验容量（满员报错，已在房重入放行），`room:create` 将 `max_members` 夹在 1..50。
+- **DJ 规则**：`music:play/pause/seek/next`、`music:sync_state`、`music:sync_config` 仅当前 DJ 可发；`music:request_dj` 仅在无 DJ（或 DJ 已失效）时允许任意成员申请，已有 DJ 时只有当前 DJ 或房主可接管。听众仍可发 `music:volume`、`music:request_state`、`music:request_song`、`music:add_song`。
+- **holder 校验**：`music:offer_song` / `music:transfer_done` / `music:transfer_failed` 只接受本轮 `music:song_requested` 记录的实际 holder；非 holder 静默忽略；每轮 200MB 累计、单块解码 ≤256KB、`total_chunks ∈ 1..4096`、index 合法且 base64 合法。
+- **song_id / 字段白名单**：`song_id`/`next_song_id` 拒绝空、`.`/`..`、大小写不敏感的 `tags.json`、末尾点/空格、路径分隔符、控制字符，长度 ≤255；`music:sync_state` 只保留 `song_id/playing/position_ms/volume/transfer_mode/dj_server_time/next_song_id` 并强制 `type`、`timestamp_server`，不透传客户端 `id` 与未知字段；各类广播不携带 `id`。
+- **P2P 授权**：`peer:offer/answer/ice/bye` 仅在双方同房或存在未过期 grant（300s）时转发（传歌、种子、反向打洞、测速等流程会写 grant）；只转发白名单字段、`from_user_id` 用认证身份覆盖、过滤 `id`、JSON ≤128KB；未授权/超限静默丢弃。
+- **种子严格校验**：`p2p:seed_register` 要求严格 semver（≤64）且 `file == PomoSolo_<version>_x64-setup.exe`、`size ∈ [0, 200MB]`（允许 0）；`p2p:seed_list` 最多返回 20 条并清理过期；`p2p:seed_fetch` 要求目标为对应版本在线种子并写 grant；`p2p:reverse_transfer_request` 只允许 `song_id` / `version` 二选一，`parallel` 夹 1..4。
+- **帧与日志**：单条 WS 负载上限 1MB，超限发 close 1009 并断开；同账号新连接踢旧连接（旧连接 close 4001，踢人等待移出全局锁），旧连接迟到消息被丢弃；`room:chat` 消息截断到 2000 字符；`log_message` 只记录路径、丢弃 query（WS token 不再进日志），`p2p:online` 的 stderr 不再打印用户名。
+- **已知残留**：同房成员之间仍可互发 peer 信令；`p2p:test_request/reverse/bidir` 仍可被任意在线用户发起（目标端自动接收，属既有产品行为）；`p2p:online` 仍返回全部在线用户 ID/用户名（测试工具依赖）；`p2p:test_result` 未做 grant 校验；`p2p:online`/聊天等未加 rate limit；旧连接踢人的真实重连/rejoin 行为未做生产 E2E；历史日志中已落盘的 token 不会自动清除（JWT access token 15 分钟有效；是否轮换 `JWT_SECRET` 由运维评估）。
+
+> 完整消息约束见 `server-planning/EXTERNAL-INTERFACES.md` §4.3；审计与补丁依据见 `temp-debug/server-audit.md`、`temp-debug/server-p0-summary.md`。
+
+### 7.9 已发布 4.8.0 客户端残留与升级要求
+
+服务端 P0 补丁能拦截**经服务器中转/注册**的非法路径与超限数据，但不能替代客户端自身校验。已发布的 4.8.0 客户端仍存在：
+
+1. **`tags.json` 覆盖与分片无上限**（经中转路径）：4.8.0 的 `music_receive_song_chunk` / `music_finalize_song` 未拒绝 `tags.json` 等元数据文件名，分片也无单块/累计/片数上限；服务端 P0 已拒绝非法 `song_id` 与超限 `offer_song`，但**P2P 直传不经服务器**，仍依赖客户端校验。
+2. **种子下载无上限**：4.8.0 的种子分片缺少 256KB/200MB/4096 片/顺序与 Beta 门禁；服务端 P0 只能收紧种子注册/列表/拉取授权，数据面仍走 P2P 直连。
+3. **其他旧协议差异**：已有 DJ 时普通成员的 `request_dj` 会静默无效；非 holder 的 `transfer_done/failed` 会失效；`room:members` 快照仅含 `userId/username/online`，`status`/`todayMinutes` 由客户端用 `room:member_status` 与排行榜补齐。
+
+**结论**：服务端 P0 应视为纵深防御；已发布的 4.8.0 用户仍需升级到包含客户端安全校验的版本（4.8.1，含 `is_safe_song_file_name`、`is_valid_version`、种子分片/总量/顺序限制与验签绑定版本）才能关闭客户端根因。Android/其他端若使用不同种子文件名或依赖「空 `room_id` 留在房内」语义，需先对齐协议再升级服务端。
+
+### 7.10 本地凭据与「记住密码」回填（明文密码 IPC）
+
+- **落盘仍为加密态**：`credentials.json` 中密码用 AES-256-GCM 加密（密钥由 hostname + username 派生），明文不落盘；PWA 不保存账号密码（靠 refresh token 自动登录）。
+- **回填需要明文过 IPC**：为支持「记住密码」回填登录表单，`load_credentials` 在解密成功后经 Tauri IPC 返回 `password`（明文）与 `passwordEncrypted`；前端只在 `stores/auth.ts` 的 `savedCredentials` 内存中缓存（记住登录成功时写入，登出/切换模式时清空），不写入 `localStorage`/`data.json`；`AuthPanel` 在面板关闭/登录成功时清空表单里的密码等敏感输入。
+- **威胁模型取舍**：明文进入渲染进程后，与用户手动输入密码处于同一信任边界；渲染层 XSS 或本机调试者可读到该密码。接受此取舍的前提是 CSP 禁止外链脚本、`get_api_key` 的隔离目标不变；若未来要求「密码永不进渲染层」，需改为只返回用户名/仅自动登录（后端 `cloud_get_session` 自行解密），并接受无法回填密码的交互降级。
+- **约束**：仅保存过凭据时返回；解密失败/无凭据返回 `None`；前端读取失败不得阻断登录；自动登录只由后端 `cloud_get_session` 执行，前端回填不参与鉴权；取消「记住密码」或未勾选时登录成功会清掉旧凭据，避免下次仍自动填充/自动登录。
+- **自动登录失败分类**：只有服务器明确判定凭据失效（HTTP 401、账号不存在/密码错误等明确文案；其他 4xx 需命中账号/密码类错误）才清除本地凭据；网络错误、超时、5xx、429/408、200 但响应格式异常均保留凭据并返回可重试错误，避免断网/服务器故障误删用户凭据。
+- **管理员 Key 清理**：登录新会话前先清空内存 `ChartsState.api_key`，仅 admin 重新注入；登出清 tokens + 会话 + Key；`cloud` 模式下 AI 不再回退 `data.json` 的本地 Key；`set_api_mode` 切换模式时清内存 Key；`sync_deepseek_key` 收到 401/403 或 200 但无 Key 时清空旧 Key（5xx/网络错误保留，下次恢复会话再试）。
 
 ---
 
@@ -451,6 +487,7 @@ PomoSolo 支持两种 API 模式：
 | 凭据文件被复制到其他机器 | AES-256-GCM 密钥由 hostname + username 派生，跨机器无法解密 |
 | 凭据文件被篡改 | GCM 认证标签会检测到篡改，解密失败 |
 | 渲染层 XSS 窃取 API Key | API Key 使用在 Rust 端，渲染层只能拿到布尔值（改进后） |
+| 渲染层 XSS 窃取「记住的密码」 | 明文只在内存用于回填、不写 `localStorage`；CSP 禁止外链脚本；要求零暴露时改为仅自动登录（见 §7.10） |
 | 渲染层 XSS 执行任意代码 | Tauri 无 Node 集成，CSP 禁止 `unsafe-eval` 和内联脚本 |
 | 暴力破解云端密码 | PBKDF2-SHA512 100,000 次迭代 + 16 字节随机 salt |
 | 中间人攻击 API 调用 | 全部走 HTTPS |
@@ -471,7 +508,7 @@ PomoSolo 支持两种 API 模式：
 - 用户机器未被 rootkit 感染
 - 用户操作系统为正版 Windows 10/11，WebView2 已更新到最新版
 - 用户不会主动用管理员权限修改 `credentials.json` 并期待它仍能解密
-- 自建服务器（`SERVER_URL`）已配置强 JWT_SECRET，且仅通过 HTTPS 对外提供服务（当前为 HTTP + 内网策略，备案后切 HTTPS）
+- 自建服务器（`SERVER_URL`）已配置强 JWT_SECRET，且仅通过 HTTPS 对外提供服务
 - access token 15 分钟过期 + refresh token 30 天滚动刷新，refresh token 泄露风险可控
 
 ---
@@ -487,6 +524,9 @@ PomoSolo 支持两种 API 模式：
 - [ ] `credentials.json` 文件权限是否为仅当前用户可读写（Windows ACL）
 - [ ] 自建服务器 `JWT_SECRET` 是否足够强、是否未泄露
 - [ ] `get_api_key` 命令是否仍返回完整 Key（应为布尔值）
+- [ ] `load_credentials` 返回的明文 `password` 是否仅用于表单回填、未写入前端持久化存储/日志
+- [ ] 已发布客户端是否已包含 `is_safe_song_file_name` / 种子限额 / 验签绑定版本（4.8.0 残留需推动升级）
+- [ ] 服务端 P0 权限/帧上限是否生效，`log_message` 是否已去除 WS token query
 - [ ] DevTools 在 release 构建中是否禁用（`#[cfg(debug_assertions)]` 应保证）
 - [ ] Rust 端 `unwrap()` 是否会在恶意输入下 panic（应改为 `?` + `map_err`）
 
@@ -501,13 +541,18 @@ PomoSolo 支持两种 API 模式：
 | PBKDF2 密码哈希 | `src-tauri/src/modules/cloud_auth.rs::hash_password / generate_salt` |
 | 凭据文件路径 | `src-tauri/src/modules/cloud_auth.rs::get_credentials_path` |
 | 凭据存储 / 读取 / 清除 | `src-tauri/src/modules/cloud_auth.rs::save_credentials / load_credentials / clear_credentials` |
-| 云端登录验证 | `src-tauri/src/commands/cloud_auth.rs::cloud_login` |
+| 云端登录验证 / 失败分类 / 管理员 Key 清理 | `src-tauri/src/commands/cloud_auth.rs::cloud_login / interpret_login_response / clear_cloud_auth_state` |
+| 本地凭据回填 DTO（明文密码 IPC） | `src-tauri/src/commands/cloud_auth.rs::load_credentials / SavedCredentials` |
+| 前端凭据回填与内存缓存 | `src/components/AuthPanel.vue`、`src/stores/auth.ts::savedCredentials / loadSavedCredentials` |
+| AI / 下载 Key 选择（云端不回退本地 Key） | `src-tauri/src/commands/ai.rs::select_api_key` |
 | API Key 读写 | `src-tauri/src/commands/cloud_auth.rs::get_api_key / save_api_key` |
 | API 模式切换 | `src-tauri/src/commands/cloud_auth.rs::get_api_mode / set_api_mode` |
 | 前台检测 API Key 隔离 | `src-tauri/src/modules/foreground_inspection.rs::check_is_entertainment` |
 | CSP 配置 | `src-tauri/tauri.conf.json::app.security.csp` |
 | 权限配置 | `src-tauri/capabilities/default.json` |
 | 数据目录 | `src-tauri/src/modules/data_manager.rs::get_data_dir` |
+| 服务端 WS 权限/校验（P0） | `server-planning/ws_server.py`（`_room_ctx` / `_safe_song_id` / `_peer_allowed` / `_housekeeping`）+ 线上 `server.py::log_message` |
+| 更新 HTTP 上限 / 验签 | `src-tauri/src/commands/update.rs::update_download_exceeds_limit / verify_installer_for_version` |
 | Rust 依赖版本 | `src-tauri/Cargo.toml` + `Cargo.lock` |
 | 前端依赖版本 | `package.json` + `package-lock.json` |
 

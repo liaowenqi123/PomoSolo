@@ -66,15 +66,23 @@ Electron 时代，已不适用；以本文件和代码为准。
   （或显式 `lock_garden_rmw`）持有整段“读→改→写”事务锁，避免 addFocus+recordFocus /
   grow+harvest / 快速买卖并发丢更新；锁顺序 async → std，闭包内禁止重入；
 - 更新链路：`commands/update.rs` 验签绑定 minisign trusted comment 的文件名/版本 +
-  global signature；下载/种子/本地安装均校验 `is_newer` 与 Beta 门禁；种子分片限制 256KB/片、
-  200MB/次、4096 片且 index 严格顺序；本地安装包任意版本但必须验签（本机 latest.json →
+  global signature；HTTP 下载/种子均校验 `is_newer` 与 Beta 门禁；种子分片限制 256KB/片、
+  200MB/次、4096 片且 index 严格顺序；HTTP 更新下载累计上限 200MB（`Content-Length` 与流式累计
+  双重检查，超限中止，`update_download_exceeds_limit`）；本地安装包保持任意版本覆盖安装语义，但必须验签（本机 latest.json →
   同目录 `.sig` → GitHub 对应 tag latest.json，取签走系统代理；兼容浏览器重复文件名）；
-- 网络健壮性：WS `pending` 在发送失败/超时/通道关闭时清理；前台 DeepSeek 请求 10s 超时；
+- WS 并发：`modules/ws.rs` 建连 single-flight（并发调用共享同一次尝试，失败/leader 取消后可重试）、
+  连接代际校验（旧 reader/keepalive 退出只释放自己的代际，不清新连接、不重复发 `ws-disconnected`）、
+  `pending` 按代际清理；`request` 把服务端 `type:error` 与断开注入的错误统一转为 `Err`（不再当成功返回）；
+  前台 DeepSeek 请求 10s 超时；
   自习室 `room_id` 做路径段编码并拒绝 `.`/`..`；
 - 路径安全：音频删除/播放/时长读取统一走 `resolve_song_path`，拒绝路径分隔符/`..`/绝对路径；
   P2P 传输歌曲名走安全校验；P2P 信令保留字段（type/id/to_user_id）不可由 payload 覆盖；
-- 凭据：`modules/cloud_auth.rs` 使用 AES-256-GCM + PBKDF2-SHA512，
-  JWT refresh token 自动续期；
+- 凭据与自动登录：`modules/cloud_auth.rs` 使用 AES-256-GCM + PBKDF2-SHA512，JWT refresh token 自动续期；
+  `commands/cloud_auth.rs::interpret_login_response` 区分「明确凭据失效」与「临时故障」——只有 401/账号不存在/
+  密码错误等明确失效才在自动登录失败时清本地凭据，断网/超时/5xx/429/响应异常保留凭据并返回可重试错误；
+  `load_credentials` 会返回解密后的 `password` 供「记住密码」回填（仅内存缓存、不落盘，威胁模型见
+  `docs/SECURITY.md` §7.10）；登录新会话/登出/切换模式时清空 `ChartsState.api_key`，仅 admin 重新注入；
+  `commands/ai.rs::select_api_key` 仅 `local` 模式回退 `data.json` 的 `apiKey`，云端模式不回退；
 - 安全设计详见 [`../docs/SECURITY.md`](../docs/SECURITY.md)。
 
 ## 5. 开发、测试与构建

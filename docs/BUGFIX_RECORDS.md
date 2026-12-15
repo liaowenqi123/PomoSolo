@@ -87,7 +87,7 @@
 **验证**：
 - `cargo test --lib`：370 passed / 0 failed / 1 ignored（update 65 例 + 22 个新安全用例）；
 - 真实开发物离线验证：4.1.0 exe + `.sig` 完整通过（主签名 + global sig + 版本绑定）；4.5.16 真实 GitHub/服务器 latest.json 绑定与 global sig 通过；`deprecated/old-builds/PomoSolo_4.1.1_x64-setup.exe` 与其 `.sig` 本体不匹配（旧 `verify_installer` 同样失败，属归档文件问题，建议后续核查）；
-- 残留风险：验签→spawn 的本地同用户 TOCTOU；HTTP 下载无大小上限、GitHub 源仍走系统代理；旧 tag 在线校验依赖其发布 latest.json（否则需同目录 `.sig`）。
+- 残留风险：验签→spawn 的本地同用户 TOCTOU；GitHub 源仍走系统代理；旧 tag 在线校验依赖其发布 latest.json（否则需同目录 `.sig`）。HTTP 下载无大小上限已在第 43 条补上 200MB 上限。
 
 ---
 
@@ -122,6 +122,35 @@
 - GitHub Actions 最新 `main`（含本轮修复前的 `6a2da0c`）已 success；本轮修复随后续提交重新触发。
 
 **遗留（需服务器/后续）**：`ws_server.py` 同步听歌/P2P 权限、种子注册约束与 4.1.1 归档签名核查仍需服务器部门处理；本地安装旧 tag 无 `latest.json`/`.sig` 时仍会拒绝（安全取舍）；测速类 25s 兜底仍会关闭超时测试连接（诊断工具，非用户传输）。
+
+---
+
+### 43. 第三批：服务器 P0 安全加固 + 多模块复核 / PWA / UI（主部门）
+
+**来源**：用户要求继续深挖后，并行启动服务器只读审计、PWA 审计、AI/登录/自习室/图表审计、真实窗口 E2E、音乐目录 UI、Auth/WS/Charts/StudyRoom 修复与独立复核；详细证据见 `temp-debug/server-audit.md`、`server-p0-summary.md`、`pwa-audit-report.md`、`e2e-findings.md`、`ws-review2-report.md` 等（均不入库）。
+
+**服务器（P0，已部署，2026-12-15）**：
+- `server-planning/ws_server.py`（与线上同源）升级为成员/DJ/holder 授权模型：`_room_ctx` 房间成员校验；`presence:update` 不再隐式换房（显式空 `room_id` 才离开）；`room:leave`/`pomo_done` 只信连接实际房间；房主/容量入内存房状态；DJ 仅成员可申请、有 DJ 时仅当前 DJ/房主可接管；`play/pause/seek/next/sync_state/sync_config` 为 DJ 专属，`volume/request_state/request_song/add_song` 保持听众可用。
+- 传歌安全：记录 `req["holder"]`，`offer_song`/`transfer_done/failed` 仅 holder 可发；分片 index/total/256KB/200MB/4096 片严格校验；`song_id/next_song_id` 经 `_safe_song_id`（拒绝 `tags.json`、`../`、分隔符、末尾点空格、控制字符等）；`sync_state` 字段白名单并去 `id`。
+- P2P/种子：短时 grant（300s）+ 同房授权，`peer:*` 过滤 `id`/字段白名单/128KB 上限；种子严格 semver + `PomoSolo_<ver>_x64-setup.exe` + size 0..200MB；`seed_list` 限 20/清过期；`seed_fetch` 校验目标种子/TTL；`reverse_transfer_request` 校验角色/版本/并行度；断线/离开/换房/housekeeping 清 DJ 并广播 `music:dj_changed(null)`。
+- P1：WS 帧 1MB（超限 close 1009）、chat 2000 字截断、同账号踢旧连接移出锁外、旧连接迟到消息丢弃；线上 `server.py` 的 `log_message` 应用 `/tmp` 补丁去 query（不再把 `?token=` 写日志）。
+- 部署与回滚：备份 `/home/ubuntu/frontend/ws_server.py.bak-perm-20261215134846`、`server.py.bak-log-20261215134846`；仓库文件 scp 后 `py_compile`，`docker restart frontend-web`；回滚即恢复备份再重启。验证：本地 `ws-perm-verify.py` **203/203** 断言；生产只读冒烟（测试账号房间创建/加入/DJ/听众申请被拒/非法 tags.json 不广播/清理删除）**全 PASS**；`/updates/latest.json`、主站、留言板 HTTP 200；本地/线上 ws_server SHA256 一致。
+
+**客户端 / PWA / UI**：
+- **认证**：自动登录只在 401/明确账号密码错误时清本地凭据，断网/5xx/429/200 异常保留并可重试；登出/换普通账号/切本地/切模式清管理员注入的 DeepSeek Key，并新增 `ChartsState.auth_epoch` 防迟到 Key 同步 TOCTOU；登出即使服务器失败也清本地记住的密码；AuthPanel 清密码/提示、记住密码回填（明文仅经 IPC、不落盘，见 SECURITY §7.10）、IME/loading/checkbox 修复。
+- **WS/自习室**：`ws.rs` 重写为建连 single-flight + 连接代际，旧 reader/keepalive 不再清新连接/重复发事件；`request` 将服务端 `type:error` 与断开错误统一转 `Err`（避免 join/create 误判成功）；`study_room_get_members` 读真实 `room:members` 快照，掉线/重开自愈 rejoin，处理 `room:closed`，presence 不再每 15s 重置 idle，成员状态/今日时长展示；`event_buffer` 仅清成员快照保留其它事件。
+- **Charts/下载**：榜单切源请求序号（旧响应丢弃、后发覆盖）、免责声明/下载弹窗 Esc 层级与状态复位、DownloadDialog IME；`downloader::find_existing_song` 由子串误判改为精确/` - `前后缀匹配；`update.rs` HTTP 下载加 200MB 累计上限（Content-Length + 流式双检，超限不重试）。
+- **PWA**：播放集合 active queue 真正生效；标签 override/刷新不回退；正向计时统计与跨天 watcher；PWA 恢复默认不再露出死按钮；manifest 生成器兼容 tags.json 三种形状；WS 鉴权重连停止、登出断连、SW 更新检测、缓存上限、iOS 音量隐藏。
+- **音乐/UI**：目录树右键/行内 `⋯` 重命名/删除（校验、确认、Esc/键盘、空目录计数修复）；`MusicTagModal` Teleport 到 `body` + `position: fixed`，修复全屏音乐库被 `.music-player` 层叠上下文裁成 298×105 且被 sheet 遮挡；计时器 `statusText` 区分单次/计划/正向与 running/paused/ready。
+- **E2E 工具**：新增 `desktop-timer`（13 步）、`desktop-focus`（10 步，真实惩罚，需备份数据）、`desktop-timer-realclick`（SendInput）真实窗口配方。
+
+**验证（最终）**：
+- `npm test`：76 文件 **1445** 例全过；`cargo test --lib`：**414 passed / 0 failed / 1 ignored**；
+- `npx vue-tsc --noEmit`、`npm run test:coverage`、`npm run pwa:build`、`npm run ui:check`、`npm run ui:test`（13/13）通过；
+- 真实窗口 `ui:drive --recipe desktop-timer` **13/13**、`desktop-panels` **12/12**，热区审计 0 条；
+- 生产 P0 冒烟：房间创建/加入/DJ/听众越权被拒/非法 song_id 不广播/删除清理全 PASS。
+
+**残留**：已发布 4.8.0 客户端仍有 `tags.json` 覆盖/种子无上限/P2P 直传绕过等（需 4.8.1）；服务器 `p2p:test_*` 仍允许任意在线互发自动接收、`p2p:online` 仍返回全部在线列表；客户端唯一挂起 offer 兜底需 4.8.1 收紧；`server.py` log 脱敏补丁仅线上应用未入库；PWA 自习室 shim 与移动端行内菜单待后续；桌面端 `ws-disconnected` 未解析 4001 踢出码（PWA 已处理）。
 
 ---
 

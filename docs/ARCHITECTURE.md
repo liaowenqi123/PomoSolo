@@ -86,7 +86,7 @@ PWA 不复制桌面端组件，而是通过 Vite alias 把 `src/` 原样编译�
   `data.json` / `settings.json` / `garden_data.json`；
 - 凭据：`modules/cloud_auth.rs` 使用 AES-256-GCM + PBKDF2-SHA512；
   云端使用 JWT access/refresh token；
-- 前端不保存明文密码；PWA 使用 refresh token 自动登录；
+- 前端不落盘保存明文密码；「记住密码」回填时明文仅经 IPC 进内存（不写 `localStorage`），PWA 使用 refresh token 自动登录（详见 `SECURITY.md` §7.10）；
 - 详细安全设计见 [`SECURITY.md`](./SECURITY.md)。
 
 ## 7. 服务器集成

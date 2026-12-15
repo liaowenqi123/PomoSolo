@@ -884,7 +884,7 @@ npm run ui:drive -- --recipe desktop-music-panel
 
 ### 8.6 PWA
 
-新命令均有 registry shim（`src/pwa/tauri/commands/music.ts`）：目录/标签存 `localStorage:music-meta`（`paths`/`multiTags`/`dirs` 字段，见 `src/pwa/storage.ts`）；集合命令 no-op（PWA 引擎在前端）。
+新命令均有 registry shim（`src/pwa/tauri/commands/music.ts`）：目录/标签存 `localStorage:music-meta`（`paths`/`multiTags`/`dirs` 字段，见 `src/pwa/storage.ts`）。2026-12 起 PWA 引擎实现 active queue：`music_set_playlist/clear_playlist` 真正生效，上一首/下一首/自动播完只在集合内选歌，集合清空后自动播完停止、手动切歌回落全库，删除/刷新歌单时集合自动收敛（与桌面 `audio_player.rs` 的 `active_list` 语义一致）。标签改动优先反映本地元数据，`music_get_playlist` 主标签/多值标签/目录/颜色不被 manifest 旧值回退；`generate-music-manifest.mjs` 兼容 `tags.json` 三种形状并只输出字符串 `tag`。PWA 专属层细节（设置守卫、统计桥、状态文案、WS 重连/更新检测等）以 `src/pwa/README.md` 为准。
 
 ### 8.7 2026-10 留言板 #3 修复（音乐库交互）
 
@@ -922,6 +922,25 @@ npm run ui:drive -- --recipe desktop-music-panel
 | `nextSongHint` 在途回包写回旧值 | `musicPeekNext` 在途时模式/集合变化，回包仍写 `forTrack=当前歌` | 增加 `nextHintEpoch`，invalidate 后丢弃旧回包 |
 
 验证：`npm test`（新增 music store / p2p / MusicPlayer / MusicTagModal / StudyRoom 回归，含反向兜底只清挂起、在途 hint 丢弃、3s 兜底真实危险场景）、`npx vue-tsc --noEmit`、`npm run ui:check`、`npm run ui:test`（13/13）；真实窗口 `ui:drive --recipe desktop-quick` 热区审计从 4 条降到 **0 条**（侧边栏/播放器收起把手改为透明 24px+ 热区，视觉细条不变，且与 `.status` 不重叠）。
+
+### 8.9 2026-12 音乐库目录管理 / 空目录计数 / 标签弹窗层级
+
+| 问题 | 根因 | 修复 |
+|---|---|---|
+| 目录树无重命名/删除入口 | 后端/API/store 已有 `renameDir`/`deleteDir`，但 UI 没有入口 | 目录行内 `⋯` + 右键「目录操作」菜单（重命名 / 删除）；键盘 `ContextMenu` / `Shift+F10` 可打开，↑↓/Home/End/Enter/Esc 可操作 |
+| 重命名/删除缺少校验与确认 | 直接调用后端，误操作风险高 | 重命名弹窗校验空/超 24 字/含 `/`/与原名相同/撞系统目录名/重名（含未展开节点），输入法 `isComposing` 时不提交；删除为二次确认，写明「N 首归未分类、不删文件」，默认焦点在「取消」；失败保留弹窗并展示后端原因 |
+| 空目录在树里显示「1 首」 | `_dirs` 空目录注册表条目被当作一首歌计入 `count/subtreeCount` | `buildDirTree` 支持 `empty: true`：只建节点、不计数；store 给空目录条目打标，重命名/删除成功后同步迁移/剔除 `emptyDirs` 本地投影 |
+| 删除当前目录或子目录后 `activeDir` 残留 | 删除后本地目录状态未收敛 | store 把 `activeDir` 复位为「全部」；`expandedDirs` 清理旧路径；删除目录成功后 toast 展示实际归入「未分类」的歌曲数 |
+| 全屏音乐库内点标签 chip 打不开标签弹窗 | `MusicTagModal` 渲染在 `.music-player`（`transform` + `z-index:200` 层叠上下文）内，遮罩被全屏 sheet 盖住且只覆盖播放器尺寸 | `MusicTagModal` 改为 `<Teleport to="body">` + 遮罩 `position: fixed`，脱离 `.music-player`/`.container` 的定位与层叠上下文；遮罩用 `--z-modal-top`，与窗口 chrome/sheet 同一坐标系；Esc 仍在 document 捕获阶段处理并阻止冒泡，不误关底层音乐库。单测用 `stubs: { teleport: true }` 就地渲染，另有真实 Teleport 回归用例 |
+| 目录树深层计数被裁 / 触屏 `⋯` 被挤 | 目录名与计数共用空间；用 `any-pointer: coarse` 判触屏会误伤带触摸屏的桌面机 | 目录名单独成 `span`，空间不足时只省略名字；`hover:none` 下 `⋯` 常显并预留 28px，桌面悬停/聚焦显形；目录栏与缩进做最小必要调整 |
+
+交互边界：
+
+- 菜单与弹窗均 `Teleport to="body"`；弹窗打开时全局 `pointerdown` 直接返回，菜单外按下只关菜单、不关底层音乐库；Esc 优先级：目录弹窗 > 标签弹窗 > 目录菜单 > 歌曲右键菜单 > 收起/关闭音乐库。
+- 重命名成功后 `expandedDirs` 做旧前缀→新前缀映射（子树不收起）、焦点回到新目录行；删除后焦点回到目录树首项。
+- store 已有 `renameDir`/`deleteDir` 仍会触发 `requestPlaylist()` 校准；空目录迁移/剔除先在本地投影完成，避免等待后端事件期间树/计数闪回。
+
+验证：`MusicPlayer.test.ts`（新增组件用例：入口/菜单 pointerdown/Esc/外部关闭、键盘菜单、重命名成功+焦点+展开映射、校验、系统目录失败、弹窗 pointerdown/Tab/Esc、删除确认/取消/成功+activeDir 收敛、空目录、删除失败）、`musicLibrary.test.ts`（空目录计数）、`music.test.ts`（空目录注册表迁移/剔除）、`vue-tsc`、`ui:check`、`ui:test`；浏览器 mock 与 `ui:shot` 截图覆盖重命名/删除成功链路、空目录计数、触屏模拟。真实 Tauri 后端路径未在本轮 `ui:drive` 中单独覆盖（系统目录拒绝/非法字符/重名由 Rust 返回、store 透传；重名与撞系统目录名已由前端拦截）。
 
 ---
 

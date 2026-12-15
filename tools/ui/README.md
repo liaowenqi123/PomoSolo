@@ -314,6 +314,33 @@ Android 端用 `uiautomator dump` 做**同一套判据**（`tiny-target` 按 dp�
   （`settings-panel__close`）。不加 `classNameNotContains: "window-controls"`
   会匹配到窗口关闭按钮，**一点就把整个应用关掉**。
 
+#### 计时 / 正向 / 专注 / 计划配方（2026-12）
+
+| 配方 | 覆盖 | 运行要求 |
+|---|---|---|
+| `desktop-timer` | 单次开始→重置；正向（切模式→00:00→开始→暂停→重置回 00:00）；计划（加项→开始→重置→再加项） | 默认 UIA 即可（全程 InvokePattern，不移动光标） |
+| `desktop-focus` | 专注开关开/关、运行中禁止暂停、运行中重置触发真实惩罚弹窗、关闭弹窗、关闭后「开始/暂停」生效 | 默认 UIA；**⚠️ 会真实调用菜园惩罚、修改真实数据** |
+| `desktop-timer-realclick` | 用真鼠标 `SendInput` 点 Text「正向」「单次」，验证模式标签真的点得到（命中测试） | **必须加 `--allow-sendinput`**；会移动光标，窗口不能被遮挡 |
+
+```bash
+npm run dev                       # 建议自己独占 18421，再给 drive 加 --no-server
+npm run ui:drive -- --recipe desktop-timer --no-server
+npm run ui:drive -- --recipe desktop-focus --no-server          # ⚠️ 先备份 app data
+npm run ui:drive -- --recipe desktop-timer-realclick --no-server --allow-sendinput
+```
+
+> **⚠️ 数据安全（必读）**：`desktop-focus` 会在「专注运行中重置」时真实执行一次菜园惩罚——
+> 未成熟作物枯萎（再次惩罚会永久清除）、连击清零、`totalLosses` +1。运行前备份
+> `%APPDATA%\com.pomosolo.app\PomoSolo\data\` 下的 `data.json` / `garden_data.json` / `settings.json`，
+> 关闭应用后还原。`desktop-timer` 全程不打开专注模式；若真实数据有连击，运行中重置也可能清零连击，建议一并备份。
+> 应用运行会改写 `music-player/music/tags.json`，跑完执行 `git checkout -- music-player/music/tags.json` 还原（未提交内容先自行保存）。
+
+> **稳定性提示（真实窗口 E2E 已知坑）**：
+> - 多个 agent 共用 18421 dev server 时，先启动者结束会停服，导致仍开着的应用整页 reload、状态重置 → 自己起 `npm run dev` 并用 `--no-server`；
+> - 并发修改源码触发 Vite 编译错误遮罩会盖住窗口，真鼠标点击可能只关掉遮罩 → 尽量在源码安静时跑，或改用静态构建产物；
+> - 页面 reload/未渲染时 UIA 树会退化成约 10 个宿主节点，点击全部失败；等渲染恢复即可；
+> - 模式标签的外层可点元素是 `Group.mode-label`（name 为空、带 InvokePattern），优先用 `classNameContains: "mode-label"` + `index`（0=单次 1=计划 2=正向）定位；专注开关同理用 `Group.focus-mode-switch`。
+
 #### 真实热区审计
 
 `ui:drive` 会顺带审计真实窗口的点击热区，报的是 **CSS 类名**（= 去哪改），不是 emoji：

@@ -551,6 +551,18 @@ Vue 重新渲染：
 - 单次模式预设通过 `timer.setPresetTime(minutes)` 写入当前模式；`Presets` 高亮直接由 `totalMs` 计算，切模式/完成后自动同步。
 - 正向计时 `reset()` 回到 `00:00`，`start()` 不会把 0 重置成 `totalMs`；累计满 1 分钟在重置/切走时由 `stopwatchDoneId` 通知 App 写入统计。
 
+### 6.6 计时器状态文案（`statusText`）
+
+计时器下方状态文案由 `App.vue` 的 `statusText`（PWA 为 `src/pwa/statusText.ts::resolveTimerStatus`）按 `phase × appMode × mode` 统一计算，不再只判断 running/plan：
+
+| 阶段 | 单次/计划（工作） | 单次（休息） | 正向 |
+|---|---|---|---|
+| ready | 准备开始专注工作 / 准备开始计划 | 准备开始休息 | 准备开始正向计时 |
+| running | 专注中... | 休息中... | 正向计时中... |
+| paused | 已暂停 / 计划已暂停 | 休息已暂停 | 正向计时已暂停 |
+
+> 暂停态不再回落成「准备开始专注工作」；正向计时运行/暂停有独立文案。修改文案需同步桌面与 PWA 两处，并更新真实窗口配方（`desktop-timer` 断言这些文案差集）。
+
 ---
 
 ## 7. 常见问题排查

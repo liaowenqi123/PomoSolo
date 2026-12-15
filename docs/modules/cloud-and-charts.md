@@ -9,6 +9,18 @@
 > 两个模块共用同一套 DeepSeek API Key 体系（云端模式从 Supabase 用户表派生、本地模式由用户手动输入），因此合并文档。
 > 迁移自 Electron 旧版 `deprecated/electron/src/modules/cloudAuth.js` + `deprecated/electron/src/scripts/modules/charts.js` + `deprecated/electron/main/ipc-cloud.js` + `deprecated/electron/main/ipc-music.js`。
 
+## 0. 当前实现补充（2026-12，自建服务器版本）
+
+> 第 1 节起保留 Supabase 时代的历史方案与踩坑；当前命令契约以本节和实际代码为准。
+
+- **自动登录失败分类**（`commands/cloud_auth.rs`）：`perform_login` 返回 `Success / InvalidCredentials / Transient`。只有服务器明确判定凭据失效（401、账号不存在/密码错误等明确文案；其他 4xx 仅在错误信息命中账号/密码类关键词时）才清除本地凭据；网络错误、超时、5xx、429/408、200 但响应格式异常都保留本地凭据并返回可重试错误（`cloud_get_session` 返回 `Err("自动登录暂时失败…已保留本地凭据")`），避免断网/服务器故障误删凭据。`cloud_login` 对外仍返回 `{ success, user, error }`，`Transient` 映射为 `success:false`。
+- **管理员 Key 清理**：新会话登录前先清空 `ChartsState.api_key`，仅新会话 `admin=true` 才重新 `GET /api/v1/config/deepseek-key` 注入；`cloud_logout` 同时清 tokens + 会话 + 内存 Key；`set_api_mode` 切换模式清内存 Key；`ai.rs::select_api_key` 仅在 `local` 模式回退 `data.json` 的 `apiKey`，`cloud` 模式不回退（登出/换普通账号后不会继续用旧 Key）；`sync_deepseek_key` 遇 401/403 或 200 但无 Key 时清空，5xx/网络错误保留。
+- **记住密码回填与明文密码 IPC**：`load_credentials` 解密后经 IPC 一并返回 `password`（明文，仅表单回填）与 `passwordEncrypted`；`stores/auth.ts` 只内存缓存 `savedCredentials`，不写前端持久化；`AuthPanel` 打开时回填账号/密码并联动「自动登录 ↔ 记住密码」，登录成功/关闭面板/登出/切换模式清空密码等敏感表单；未勾选记住密码则登录成功后清旧凭据。威胁模型与约束见 `docs/SECURITY.md` §7.10。
+- **登录表单健壮性**：Enter 提交加 `submitting || auth.loading` 守卫与中文输入法 `isComposing/keyCode===229` 判断；切 Tab/关闭清 `errorMsg/successMsg`；取消切本地时显式复位模式滑块；登出按钮防重复；`AIHelper`/`DownloadDialog` 回车同样忽略输入法组合态。
+- **榜单切源**（`Charts.vue`）：用单调递增 `chartsRequestSeq` 允许「后发覆盖」；旧响应/关闭后响应不得回写 `songs`/错误/loading；`loadedSource` 记录当前数据对应源，重开时源不一致或空数据会重拉；成功但空列表显示空态而非错误；加载中切源不再被 `isLoading` 早退吞掉，后发请求的响应胜出。
+- **榜单弹层层级与状态**：弹窗关闭（`visible=false`）时作废在途请求并复位免责声明/下载弹窗状态；免责声明与下载弹窗在 window 捕获阶段处理 Esc 并阻止冒泡，底层榜单不被连带关闭；下载模式复选框在免责声明打开时保持勾选态，取消免责声明后复位；`DownloadDialog` 关闭时清理定时器与 Esc 监听。
+- **下载器「已存在」匹配**（`modules/downloader.rs::song_stem_matches`）：不再使用 `stem.contains(target)` 任意子串匹配；改为大小写不敏感地精确匹配，或兼容 `已有名 = 歌手 - 歌名`（`stem` 以 `" - target"` 结尾）与 `已有名 = 歌名 - 歌手`（`stem` 以 `"target - "` 开头）；扩展名白名单 `.mp3`/`.m4a` 且大小写不敏感；空目标不匹配任何文件。于是有「告白气球.mp3」时下载「告白」不会被误判为已存在。
+
 ---
 
 ## 1. 模块概述
@@ -635,21 +647,24 @@ pub async fn save_credentials(
 
 ```rust
 // commands/cloud_auth.rs:27
-pub async fn load_credentials(app: AppHandle) -> Result<Option<Credentials>, String>
+pub async fn load_credentials(app: AppHandle) -> Result<Option<SavedCredentials>, String>
 ```
 
-返回 `Credentials | null`：
+返回 `SavedCredentials | null`（2026-12 起；`password` 为后端解密后的明文，仅用于回填登录表单，不落盘、只经 IPC 返回）：
 
 ```ts
-interface Credentials {
+interface SavedCredentials {
   username: string;
-  passwordEncrypted?: string;  // base64
+  /** 后端解密后的明文密码（仅「记住密码」回填表单用；无保存密码时为 undefined） */
+  password?: string;
+  /** AES-GCM 加密后的密码（base64），仅诊断/兼容，前端不尝试解密 */
+  passwordEncrypted?: string;
   clientId?: string;
   autoLogin?: boolean;
 }
 ```
 
-> 注意：前端拿到的 `passwordEncrypted` 仍是加密态，前端无法解密。自动登录的明文密码由 Rust 端在 `cloud_get_session` 内部解密使用（当前未实现，详见 `stores/auth.ts:126-133` 注释）。
+> 注意：明文 `password` 进入渲染进程只用于「记住密码」回填，缓存仅在内存（`stores/auth.ts::savedCredentials`），不写入 `localStorage`；自动登录仍由 Rust 端 `cloud_get_session` 解密凭据完成。威胁模型与约束见 `docs/SECURITY.md` §7.10。
 
 #### `clear_credentials`
 
@@ -828,7 +843,7 @@ interface DownloadStatusInfo {
 
 ### 8.7 自动登录失败
 
-当前实现下，`tryAutoLogin`（`stores/auth.ts:134-150`）只检查凭据存在性，实际明文密码解密由 Rust 端 `cloud_get_session` 处理，但**后端尚未实现自动登录逻辑**（详见 `stores/auth.ts:126-133` 注释）。临时方案：每次启动需要手动登录。彻底方案：在 `cloud_get_session` 内部检查凭据文件，若 `auto_login=true` 且密码验证通过，自动重建 `cloud_session`。
+当前由 Rust 端 `cloud_get_session` 读取本地凭据并自动登录：成功则重建会话与 tokens；只有明确凭据失效（401/账号不存在/密码错误等）才清理本地凭据并返回未登录；网络错误/超时/5xx/429/响应格式异常**保留凭据**并把可重试错误交给前端（`lastError`）。若断网时启动，界面可能显示未登录/错误，但凭据不会被删除，恢复网络后重试/重启即可。详见 §0 与 `docs/SECURITY.md` §7.10。
 
 ### 8.8 注册返回"用户名已存在"但实际是新用户
 
