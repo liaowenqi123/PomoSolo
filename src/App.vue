@@ -137,6 +137,28 @@ const displayMode = computed<TimerMode>(() =>
   timer.appMode === "plan" ? currentPlanType.value : timer.mode,
 );
 
+/**
+ * 计时器下方状态文案：区分单次/计划/正向与 running/paused/ready。
+ * 此前暂停态与正向态都回落成「准备开始专注工作」，看不出已暂停/正向计时。
+ */
+const statusText = computed<string>(() => {
+  const phase = timer.phase;
+  const appMode = timer.appMode;
+  const mode = displayMode.value;
+  if (phase === "running") {
+    if (appMode === "stopwatch") return "正向计时中...";
+    return mode === "work" ? "专注中..." : "休息中...";
+  }
+  if (phase === "paused") {
+    if (appMode === "stopwatch") return "正向计时已暂停";
+    if (appMode === "plan") return "计划已暂停";
+    return mode === "work" ? "已暂停" : "休息已暂停";
+  }
+  if (appMode === "plan") return "准备开始计划";
+  if (appMode === "stopwatch") return "准备开始正向计时";
+  return mode === "work" ? "准备开始专注工作" : "准备开始休息";
+});
+
 /** 应用计划项到计时器（类型 + 时长，参照旧版 Timer.setTime + updateContainerColor） */
 function applyPlanItem(item: PlanItem): void {
   timer.setMode(item.type);
@@ -764,17 +786,7 @@ watch(
             <button class="btn btn-reset" @click="onResetClick">重置</button>
           </div>
 
-          <p class="status">
-            {{
-              timer.phase === "running"
-                ? displayMode === "work"
-                  ? "专注中..."
-                  : "休息中..."
-                : timer.appMode === "plan"
-                  ? "准备开始计划"
-                  : "准备开始专注工作"
-            }}
-          </p>
+          <p class="status">{{ statusText }}</p>
         </div>
 
         <!-- 音乐播放器（绝对定位在 main-content 底部） -->

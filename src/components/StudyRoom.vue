@@ -13,7 +13,7 @@
  *
  * 通过 v-model:visible 控制显示。
  */
-import { ref, watch, onUnmounted } from "vue";
+import { computed, getCurrentInstance, ref, watch, onUnmounted } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import Modal from "./Modal.vue";
 import {
@@ -29,11 +29,13 @@ import {
   studyRoomUpdateStatus,
   type StudyRoom,
   type StudyRoomMember,
+  type StudyRoomPresenceStatus,
   type StudyRoomRankingEntry,
 } from "@/api/studyRoom";
 import { useAuthStore } from "@/stores/auth";
 import { useMusicStore } from "@/stores/music";
 import { useSettingsStore } from "@/stores/settings";
+import { useTimerStore } from "@/stores/timer";
 import { musicSyncRequestState } from "@/api/musicSync";
 import { generateRoomName } from "@/utils/roomName";
 
@@ -58,6 +60,16 @@ const authStore = useAuthStore();
 const music = useMusicStore();
 const settings = useSettingsStore();
 
+// 计时器状态 → 自习室在线状态（presence:update）：
+// - 计时器运行中且处于工作模式 → focusing；运行中且处于休息 → short_break；其余 → idle
+// - 守卫：组件在未安装 Pinia 的极简测试/只读审计脚本中挂载时退回 idle，不抛错
+const piniaInstalled = !!getCurrentInstance()?.appContext.config.globalProperties.$pinia;
+const timer = piniaInstalled ? useTimerStore() : null;
+const presenceStatus = computed<StudyRoomPresenceStatus>(() => {
+  if (!timer || timer.phase !== "running") return "idle";
+  return timer.mode === "work" ? "focusing" : "short_break";
+});
+
 /** v4.6.4：P2P 传歌压缩开关（发送端/DJ 生效，省流量） */
 async function onP2PCompressChange(e: Event): Promise<void> {
   const v = (e.target as HTMLInputElement).checked;
@@ -71,6 +83,8 @@ const view = ref<View>("main");
 const loading = ref(false);
 const toast = ref<string>("");
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
+/** 面板关闭期间产生的提示先存起来，重新打开时展示（如关闭期间收到 room:closed） */
+let pendingToast = "";
 
 // ===== 当前自习室 =====
 const currentRoom = ref<StudyRoom | null>(null);
@@ -82,17 +96,39 @@ const isOwner = ref(false);
 let detailLoaded = false;
 /** 加入流程中暂存的成员列表（join 时服务器已推送 room:members，进房间前先缓存） */
 let pendingMembers: StudyRoomMember[] | null = null;
+/** 当前房间的加入密码（仅内存保存，掉线 rejoin 时复用；退出/删除/房间关闭后清空） */
+let currentRoomPassword = "";
+/** 房主自己正在删除房间：忽略随之而来的 room:closed 广播，由 handleDelete 统一收尾 */
+let deletingRoomId: string | null = null;
+/** 房主删除请求进行中是否已收到服务器的 room:closed（即使 HTTP 响应失败，也说明房间已被删） */
+let roomClosedDuringDelete = false;
 
 // 心跳/刷新定时器
 let refreshTimer: ReturnType<typeof setInterval> | null = null;
 // 纯心跳定时器：5s 一次 studyRoomUpdateStatus（WS 消息极小，几乎不耗流量）。
 // 心跳与数据刷新分离：高频保活（防代理/NAT 掐断 + 维持在线），低频刷新数据。
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+// 重开面板时的在场检查（一次性）
+let presenceCheckTimer: ReturnType<typeof setTimeout> | null = null;
 // 15s 一次：成员/排名/房间详情刷新（REST）。
 // 旧 30s 在抢 DJ/换房等操作时易被代理掐断导致"莫名掉线"，故提高频率。
 const REFRESH_INTERVAL_MS = 15_000;
 // 心跳间隔：WS 心跳消息仅几十字节，5s 一跳流量可忽略；配合 Rust 协议层 10s Ping 双保活
 const HEARTBEAT_INTERVAL_MS = 5_000;
+
+// ===== 掉线自愈 / 重连状态 =====
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let reconnecting = false;
+/**
+ * 自动重连失败后的冷却窗口截止时间（避免反复失败刷屏）。
+ * 注意：冷却窗口只抑制重复 toast，不阻止心跳/在场检查继续尝试 rejoin
+ * （旧实现冷却期内直接 return，导致 60s 内心跳重连也不 rejoin，掉线后无法自愈）。
+ */
+let reconnectCooldownUntil = 0;
+/** WS 断开/疑似掉线后需要重新 join 恢复成员关系（成功后重置） */
+let needsRejoin = false;
+const RECONNECT_COOLDOWN_MS = 60_000;
+const RECONNECT_DELAY_MS = 3_000;
 
 // ===== 创建表单 =====
 const createForm = ref({
@@ -117,16 +153,20 @@ const syncInfoOpen = ref(false);
 
 onUnmounted(() => {
   stopRefresh();
+  clearPresenceCheckTimer();
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
   if (toastTimer) clearTimeout(toastTimer);
   if (unlistenWs) unlistenWs();
   if (unlistenWsDisconnected) unlistenWsDisconnected();
-  if (reconnectTimer) clearTimeout(reconnectTimer);
 });
 
 // ===== WebSocket 实时事件 =====
 // 服务端推送通过 "ws-event" 事件进入（见 modules/ws.rs），
-// 成员列表主要依赖实时推送更新；进入房间后由 studyRoomGetMembers
-// 触发一次 presence:update，服务端随即推送 room:members。
+// 成员列表主要依赖实时推送更新（join 快照 + 服务端每 30s 校准）；
+// room:closed 由服务端 send_to_user 发给每个在线成员，同样经 ws-event 到达这里。
 let unlistenWs: UnlistenFn | null = null;
 void listen<unknown>("ws-event", (e) => handleWsEvent(e.payload))
   .then((fn) => {
@@ -136,44 +176,27 @@ void listen<unknown>("ws-event", (e) => handleWsEvent(e.payload))
     /* jsdom 测试环境无 Tauri，静默 */
   });
 
-// WS 断开（Rust ws.rs 清理连接时 emit）：若正在房间内，提示并自动重连恢复
-// （先触发 WS 重连，再重新 join 让服务器恢复成员关系，避免"要退出重进才行"）
+// WS 断开（Rust ws.rs 清理连接时 emit；PWA ws.ts 在非手动/非被踢断开时 emit）：
+// 若正在房间内，标记待 rejoin 并在 3s 后自动重连恢复成员关系。
+// 注意：ws-disconnected 没有 payload 时也会触发；PWA 被踢（4001）带 { kicked: true }。
 let unlistenWsDisconnected: UnlistenFn | null = null;
-let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-let reconnecting = false;
-/** 自动重连失败后的冷却截止时间（冷却期内不再自动重连，避免反复失败刷屏） */
-let reconnectCooldownUntil = 0;
-
-/** 自动重连：触发 WS 重连 + 重新 join 房间恢复成员关系（防抖：reconnecting 期间不重复） */
-async function autoReconnect(): Promise<void> {
-  if (reconnecting) return;
-  if (Date.now() < reconnectCooldownUntil) return;
-  const roomId = currentRoom.value?.id;
-  if (!roomId || view.value !== "room") return;
-  reconnecting = true;
-  showToast("连接断开，正在自动重连…");
-  try {
-    // 触发 Rust 端重新建立 WS 连接（ensure_connected 幂等）
-    await musicSyncRequestState();
-    await studyRoomJoin(roomId);
-    await refreshRoomData();
-    showToast("已重新连接");
-  } catch (err) {
-    console.warn("[StudyRoom] 自动重连失败:", err);
-    showToast("自动重连失败，请退出后重新进入");
-    reconnectCooldownUntil = Date.now() + 60_000;
-  } finally {
-    reconnecting = false;
-  }
-}
-
-void listen<unknown>("ws-disconnected", () => {
+void listen<unknown>("ws-disconnected", (e) => {
   if (!currentRoom.value || view.value !== "room") return;
+  // PWA 被同账号新连接踢下线（关闭码 4001）：继续 rejoin 只会与新端互踢，直接退出房间
+  const payload = (e?.payload ?? null) as { kicked?: boolean } | null;
+  if (payload && payload.kicked) {
+    clearRoomState();
+    showToast("账号已在其他设备登录，已退出自习室");
+    return;
+  }
+  // 标记待 rejoin：即使接下来的定时重连失败，15s 刷新的心跳路径也会继续尝试（不受冷却阻塞）
+  needsRejoin = true;
   if (reconnecting) return;
-  showToast("网络连接断开，正在自动重连…");
+  if (reconnectTimer) clearTimeout(reconnectTimer);
   reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
     void autoReconnect();
-  }, 3000);
+  }, RECONNECT_DELAY_MS);
 })
   .then((fn) => {
     unlistenWsDisconnected = fn;
@@ -181,6 +204,134 @@ void listen<unknown>("ws-disconnected", () => {
   .catch(() => {
     /* jsdom 测试环境无 Tauri，静默 */
   });
+
+/** 提取错误文案（兼容 Error 与字符串/对象） */
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  return String(err ?? "");
+}
+
+/** 服务器明确表示"房间不存在/已解散"（rejoin/删除时命中 → 视为房间已关闭，退出房间视图） */
+function isRoomGoneError(message: string): boolean {
+  return (
+    message.includes("房间不存在") ||
+    message.includes("自习室不存在") ||
+    message.includes("房间已解散") ||
+    message.toLowerCase().includes("not found")
+  );
+}
+
+/** 房间加入密码已被房主修改（旧密码无法自动 rejoin） */
+function isPasswordMismatchError(message: string): boolean {
+  return message.includes("密码错误") || message.includes("密码已变更");
+}
+
+/** 上报当前专注状态（presence:update）；由进入房间、计时器状态变化、重连成功后触发 */
+async function reportPresence(): Promise<void> {
+  const roomId = currentRoom.value?.id;
+  if (!roomId || view.value !== "room") return;
+  const status = presenceStatus.value;
+  try {
+    await studyRoomUpdateStatus(roomId, status);
+    // 本地成员行同步自己的状态（服务端 room:members 快照通常不含 status，避免自己的徽标缺失/滞后）
+    const me = authStore.session?.id;
+    if (me) {
+      const self = members.value.find((m) => m.userId === me);
+      if (self) self.status = status;
+    }
+  } catch (err) {
+    console.warn("[StudyRoom] 状态上报失败:", err);
+  }
+}
+
+/**
+ * 自动重连：触发 WS 重连 + 重新 join 房间恢复成员关系。
+ *
+ * - `reconnecting` 防抖：同一时刻只跑一次；
+ * - 失败进入 60s 冷却窗口：窗口内仍允许被心跳/在场检查再次调用（静默重试，不重复 toast），
+ *   避免旧实现"失败一次后 60s 内心跳重连也不 rejoin"的死锁；成功后重置冷却；
+ * - 记住当前房间的加入密码，密码房间也能自动 rejoin；
+ * - 服务器返回"房间不存在/密码已变更"时退出房间视图，避免停留在幽灵房间。
+ */
+async function autoReconnect(): Promise<void> {
+  if (reconnecting) return;
+  const roomId = currentRoom.value?.id;
+  if (!roomId || view.value !== "room") return;
+  const inCooldown = Date.now() < reconnectCooldownUntil;
+  reconnecting = true;
+  if (!inCooldown) showToast("连接断开，正在自动重连…");
+  try {
+    // 触发 Rust 端确保 WS 连接并请求音乐同步状态（幂等；best-effort：失败不阻塞 rejoin）
+    try {
+      await musicSyncRequestState();
+    } catch (err) {
+      console.warn("[StudyRoom] 触发 WS 重连/音乐状态同步失败（继续尝试 rejoin）:", err);
+    }
+    await studyRoomJoin(roomId, currentRoomPassword);
+    // 等待期间可能已退出/关闭房间，不再继续
+    if (!currentRoom.value || currentRoom.value.id !== roomId || view.value !== "room") return;
+    needsRejoin = false;
+    reconnectCooldownUntil = 0;
+    await reportPresence();
+    await refreshRoomData({ duringReconnect: true });
+    showToast("已重新连接");
+  } catch (err) {
+    console.warn("[StudyRoom] 自动重连失败:", err);
+    if (!currentRoom.value || currentRoom.value.id !== roomId || view.value !== "room") return;
+    const message = errorMessage(err);
+    if (isRoomGoneError(message)) {
+      clearRoomState();
+      showToast("自习室已解散或不存在，已退出");
+      return;
+    }
+    if (isPasswordMismatchError(message)) {
+      clearRoomState();
+      showToast("自习室加入密码已变更，请重新加入");
+      return;
+    }
+    reconnectCooldownUntil = Date.now() + RECONNECT_COOLDOWN_MS;
+    // 冷却窗口内的静默重试失败不再刷屏；首次失败给出明确提示
+    if (!inCooldown) showToast("自动重连失败，稍后会自动重试");
+  } finally {
+    reconnecting = false;
+  }
+}
+
+function clearPresenceCheckTimer(): void {
+  if (presenceCheckTimer) {
+    clearTimeout(presenceCheckTimer);
+    presenceCheckTimer = null;
+  }
+}
+
+/**
+ * 打开面板时的在场检查：确认自己仍在房间成员列表，否则重新 join 探活/恢复成员关系。
+ *
+ * - 成员快照非空但不含自己 → 明确掉线 → rejoin；
+ * - 成员快照为空 → 可能刚创建/尚未收到快照，无法确认（旧实现直接跳过，导致
+ *   `study_room_get_members` 恒空时自愈死代码）→ 主动 join 探活；若房间已删除，
+ *   服务器返回"房间不存在" → 退出房间视图；
+ * - `needsRejoin`（WS 曾断开）→ 即便旧快照里还有自己，也要 rejoin 恢复成员关系。
+ */
+async function checkRoomPresence(): Promise<void> {
+  if (!currentRoom.value || view.value !== "room") return;
+  if (reconnecting) return;
+  const me = authStore.session?.id;
+  if (!me) return;
+  const roomId = currentRoom.value.id;
+  try {
+    const m = await studyRoomGetMembers(roomId);
+    // 等待期间可能已退出/切房
+    if (!currentRoom.value || currentRoom.value.id !== roomId || view.value !== "room") return;
+    const selfInList = m.some((x) => x.userId === me);
+    if (selfInList && m.length > 0 && !needsRejoin) return;
+    console.warn("[StudyRoom] 检测到自己可能不在房间成员列表，尝试 rejoin 探活/恢复成员关系…");
+    needsRejoin = true;
+    void autoReconnect();
+  } catch (err) {
+    console.warn("[StudyRoom] 成员资格检查失败:", err);
+  }
+}
 
 /** 成员专注状态 → 展示文案 */
 const STATUS_LABELS: Record<string, string> = {
@@ -190,30 +341,147 @@ const STATUS_LABELS: Record<string, string> = {
   long_break: "长休息",
 };
 
-/** 处理服务端 WS 推送（room:members / member_joined / member_left / member_status / pomo_done） */
+/** 解析服务端 room:members 成员数组（兼容 camelCase/snake_case，保留 status / todayMinutes） */
+function parseMembers(raw: unknown[]): StudyRoomMember[] {
+  const out: StudyRoomMember[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const userId = String(obj.userId ?? obj.user_id ?? "");
+    if (!userId) continue;
+    const minutesRaw = obj.todayMinutes ?? obj.today_minutes;
+    let todayMinutes: number | undefined;
+    if (typeof minutesRaw === "number" && Number.isFinite(minutesRaw) && minutesRaw >= 0) {
+      todayMinutes = Math.floor(minutesRaw);
+    }
+    out.push({
+      userId,
+      username: String(obj.username ?? ""),
+      online: obj.online !== false,
+      status: typeof obj.status === "string" ? obj.status : undefined,
+      todayMinutes,
+    });
+  }
+  return out;
+}
+
+/**
+ * 合并新的成员快照：
+ * - 服务端快照缺 status 时保留已知状态（否则每 30s 校准广播会把状态徽标清掉）；
+ * - 自己的状态始终以本地计时器为准（本地是状态上报的唯一来源）；
+ * - todayMinutes 以服务端快照为准；快照缺失时先保留已知值，再由 applyRankingToMembers 用今日排名刷新。
+ */
+function mergeMembers(incoming: StudyRoomMember[]): StudyRoomMember[] {
+  const prevById = new Map(members.value.map((m) => [m.userId, m]));
+  const me = authStore.session?.id;
+  return incoming.map((m) => {
+    const prev = prevById.get(m.userId);
+    let status = m.status ?? prev?.status;
+    if (me && m.userId === me && timer) {
+      status = presenceStatus.value;
+    }
+    return { ...m, status, todayMinutes: m.todayMinutes ?? prev?.todayMinutes };
+  });
+}
+
+/**
+ * 用今日排名补齐成员行的 todayMinutes：
+ * 服务器当前 `room:members` 不带 todayMinutes，而 `room:leaderboard` 有（username + focus_seconds），
+ * 两者按用户名合并即可在成员行展示真实的今日时长（服务端若已带 todayMinutes 则数值一致，以排名刷新为准）。
+ */
+function applyRankingToMembers(): void {
+  if (members.value.length === 0 || ranking.value.length === 0) return;
+  const minutesByUser = new Map(ranking.value.map((r) => [r.username, r.todayMinutes]));
+  let changed = false;
+  const next = members.value.map((m) => {
+    const minutes = minutesByUser.get(m.username);
+    if (minutes === undefined || m.todayMinutes === minutes) return m;
+    changed = true;
+    return { ...m, todayMinutes: minutes };
+  });
+  if (changed) members.value = next;
+}
+
+/** 清空当前房间相关状态（退出/删除/被解散/彻底掉线），回到主视图并停止所有定时器/重连 */
+function clearRoomState(): void {
+  stopRefresh();
+  clearPresenceCheckTimer();
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  reconnecting = false;
+  needsRejoin = false;
+  reconnectCooldownUntil = 0;
+  deletingRoomId = null;
+  currentRoomPassword = "";
+  currentRoom.value = null;
+  members.value = [];
+  ranking.value = [];
+  isOwner.value = false;
+  detailLoaded = false;
+  pendingMembers = null;
+  setPwMode.value = false;
+  setPwInput.value = "";
+  syncInfoOpen.value = false;
+  view.value = "main";
+  music.setSyncEnabled(false);
+  emit("left");
+}
+
+/**
+ * 处理服务器 room:closed（房主删除房间 / 房间被解散）：
+ * 停止心跳与刷新、清理房间/成员状态、回到主视图、关闭同步听歌并提示；
+ * 不再自动重连（needsRejoin 已清空，定时器已清除）。
+ */
+function handleRoomClosed(roomIdRaw: unknown): void {
+  const room = currentRoom.value;
+  if (!room) return;
+  const roomId = typeof roomIdRaw === "string" ? roomIdRaw : "";
+  // 只处理当前房间的关闭事件，忽略旧房间迟到的广播
+  if (roomId && roomId !== room.id) return;
+  // 房主自己点了删除：由 handleDelete 收尾（提示"已删除"），避免重复 emit/toast
+  if (deletingRoomId === room.id) {
+    roomClosedDuringDelete = true;
+    return;
+  }
+  clearRoomState();
+  showToast("自习室已被房主解散，已退出");
+}
+
+/** 处理服务端 WS 推送（room:closed / room:members / member_joined / member_left / member_status / pomo_done） */
 function handleWsEvent(payload: unknown): void {
   if (!payload || typeof payload !== "object") return;
   const evt = payload as Record<string, unknown>;
+  // 房主删房 / 房间被解散：服务器 close_room 对每个在线成员 send_to_user({type:"room:closed", room_id})，
+  // ws.rs 对无 id 的推送统一 emit 为 ws-event，因此这里能收到（此前未处理导致停留房间且心跳继续）
+  if (evt.type === "room:closed") {
+    handleRoomClosed(evt.room_id);
+    return;
+  }
   // room:members 在 join 请求发出后即被服务端广播，此时可能尚未进入房间视图
   // （currentRoom 为 null），必须先处理缓存，否则进房间后成员列表会一直为空
   if (evt.type === "room:members") {
-    // { members: [{ userId, username, online, status }] }
+    // { members: [{ userId, username, online, status?, todayMinutes? }] }
     if (Array.isArray(evt.members)) {
-      const parsed = evt.members.map((m) => {
-        const obj = (m ?? {}) as Record<string, unknown>;
-        return {
-          userId: String(obj.userId ?? obj.user_id ?? ""),
-          username: String(obj.username ?? ""),
-          online: obj.online !== false,
-          status: typeof obj.status === "string" ? obj.status : undefined,
-        };
-      });
+      const parsed = parseMembers(evt.members);
+      const me = authStore.session?.id;
       if (currentRoom.value) {
-        members.value = parsed;
-      } else {
+        members.value = mergeMembers(parsed);
+        applyRankingToMembers();
+        // 收到包含自己的成员快照 → 确认仍在房间：取消待触发的重连
+        if (me && parsed.some((x) => x.userId === me)) {
+          needsRejoin = false;
+          if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+          }
+        }
+      } else if (view.value === "join") {
         // 加入流程中（join 后、进房间前）到达的成员列表先缓存，进房间后应用
         pendingMembers = parsed;
       }
+      // 主视图/创建视图等非加入流程不缓存，避免旧房间成员快照污染之后的进入房间
     }
     return;
   }
@@ -223,11 +491,12 @@ function handleWsEvent(payload: unknown): void {
       // { user: { id, username } }
       const u = evt.user as Record<string, unknown> | undefined;
       if (u) {
+        const userId = String(u.id ?? u.userId ?? "");
         const member: StudyRoomMember = {
-          userId: String(u.id ?? u.userId ?? ""),
+          userId,
           username: String(u.username ?? ""),
           online: true,
-          status: "idle",
+          status: authStore.session?.id === userId && timer ? presenceStatus.value : "idle",
         };
         if (member.userId && !members.value.some((m) => m.userId === member.userId)) {
           members.value.push(member);
@@ -251,7 +520,10 @@ function handleWsEvent(payload: unknown): void {
         const m = members.value.find((x) => x.userId === uid);
         if (m) {
           m.online = true;
-          if (typeof status === "string") m.status = status;
+          if (typeof status === "string") {
+            // 自己的状态以本地计时器为准（避免旧广播把本地正在专注的状态改回 idle）
+            m.status = uid === authStore.session?.id && timer ? presenceStatus.value : status;
+          }
         }
       }
       break;
@@ -266,12 +538,34 @@ function handleWsEvent(payload: unknown): void {
   }
 }
 
-// 关闭弹窗时停止心跳刷新，避免后台定时器持续请求
+// 计时器状态变化 → 实时上报自习室专注状态（running+work=focusing，running+break=short_break，其余 idle）
+// 注意：面板关闭但仍在房间内时也保持上报（不依赖心跳），重新打开后不会回到旧的 idle 状态。
+watch(presenceStatus, () => {
+  if (!currentRoom.value || view.value !== "room") return;
+  void reportPresence();
+});
+
+// 关闭弹窗：停心跳/刷新/待触发的重连与在场检查，清掉临时输入与残留提示；
+// 未进入房间的向导视图回到主视图；房间状态保留，重开后恢复心跳、刷新与在场检查。
 watch(
   () => props.visible,
   (v) => {
     if (!v) {
       stopRefresh();
+      clearPresenceCheckTimer();
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      // 临时输入（尤其密码）不在关闭后残留
+      joinPwMode.value = false;
+      joinPwInput.value = "";
+      createForm.value.password = "";
+      setPwMode.value = false;
+      setPwInput.value = "";
+      if (view.value !== "room") view.value = "main";
+      pendingMembers = null;
+      clearToast();
       return;
     }
     // 打开面板时主动检查"自己是否还在房间"（所见即所得：若已掉线立即自动重连）
@@ -279,37 +573,40 @@ watch(
       // 关闭弹窗时 stopRefresh 停掉了心跳/刷新；重新打开需恢复，否则成员列表与排名不再更新、
       // 心跳也不会再发（服务器可能把仍在房间的自己判为掉线）
       startRefresh();
-      window.setTimeout(() => void checkRoomPresence(), 500);
+      // 同步一次当前专注状态 + 检查在场（不可用成员快照/WS 曾断开 → 主动 rejoin 探活）
+      void reportPresence();
+      void checkRoomPresence();
+    }
+    // 面板关闭期间收到的提示（如 room:closed）在重新打开时展示
+    if (pendingToast) {
+      const message = pendingToast;
+      pendingToast = "";
+      showToast(message);
     }
   },
 );
 
-/**
- * 检查自己是否仍在房间成员列表（服务器视角）。
- * 若服务器返回的成员列表不含自己 → 已掉线 → 自动重连（重新 join 恢复成员关系）。
- * 列表为空时跳过（可能服务器未同步/刚加入，避免误判）。
- */
-async function checkRoomPresence(): Promise<void> {
-  if (!currentRoom.value || view.value !== "room") return;
-  const me = authStore.session?.id;
-  if (!me) return;
-  try {
-    const m = await studyRoomGetMembers(currentRoom.value.id);
-    if (m.length > 0 && !m.some((x) => x.userId === me)) {
-      console.warn("[StudyRoom] 检测到自己不在房间成员列表，自动重连…");
-      void autoReconnect();
-    }
-  } catch (err) {
-    console.warn("[StudyRoom] 成员资格检查失败:", err);
-  }
-}
-
 function showToast(message: string): void {
+  // 面板关闭时不直接展示：记下来，重新打开时再展示（如关闭期间收到 room:closed）
+  if (!props.visible) {
+    pendingToast = message;
+    return;
+  }
+  pendingToast = "";
   toast.value = message;
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     toast.value = "";
+    toastTimer = null;
   }, 2500);
+}
+
+function clearToast(): void {
+  toast.value = "";
+  if (toastTimer) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+  }
 }
 
 function onClose(): void {
@@ -318,6 +615,15 @@ function onClose(): void {
 
 /** 进入某个自习室后初始化房间视图 */
 async function enterRoom(room: StudyRoom): Promise<void> {
+  // 新进入房间：重置上一次房间遗留的重连状态
+  needsRejoin = false;
+  reconnecting = false;
+  reconnectCooldownUntil = 0;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  clearPresenceCheckTimer();
   currentRoom.value = room;
   view.value = "room";
   // 应用加入流程中缓存的成员列表（join 时服务器已推送过 room:members）
@@ -343,34 +649,59 @@ async function enterRoom(room: StudyRoom): Promise<void> {
   isOwner.value = false;
   await refreshRoomData();
   startRefresh();
+  // 把当前计时器状态同步给房间（创建/加入后服务端记录默认 idle，需主动上报真实状态）
+  void reportPresence();
   emit("joined", room);
 }
 
-/** 刷新成员 & 排名 & 房间详情（房主判断） */
-async function refreshRoomData(): Promise<void> {
-  if (!currentRoom.value) return;
+/**
+ * 刷新成员 & 排名 & 房间详情（房主判断）。
+ *
+ * 掉线自愈：`needsRejoin`（WS 曾断开/待 rejoin）或「成员快照非空但不含自己」时自动 rejoin；
+ * 成员快照由 Rust `study_room_get_members` 返回最近一次 `room:members`（旧实现恒返回 []）。
+ * 刷新只发 ping 心跳、不再发 presence:update，避免每 15s 把专注状态重置为 idle。
+ */
+async function refreshRoomData(opts: { duringReconnect?: boolean } = {}): Promise<void> {
+  if (!currentRoom.value || view.value !== "room") return;
+  if (reconnecting && !opts.duringReconnect) return;
+  // 待 rejoin：由刷新/心跳驱动重试（不受冷却窗口阻塞）；autoReconnect 内部会再刷新一次
+  if (needsRejoin && !opts.duringReconnect) {
+    void autoReconnect();
+    return;
+  }
   const roomId = currentRoom.value.id;
-  // 业务心跳（WS ping）：保持在线状态 + 防止连接被中间设备掐断
+  // 业务心跳（WS ping）：保持连接活跃 + 防止连接被中间设备掐断；不带 status → 不改专注状态
   void studyRoomUpdateStatus(roomId).catch(() => {});
-  try {
-    const [m, r] = await Promise.all([
-      studyRoomGetMembers(roomId),
-      studyRoomGetRanking(roomId),
-    ]);
-    // 成员列表以 WS room:members 实时推送为主；
-    // REST 返回值非空才覆盖，避免推送先到后被空数组清空
-    if (m.length > 0) members.value = m;
-    ranking.value = r;
-    // 定时心跳：检测到自己已不在服务器成员列表 → 掉线 → 自动重连恢复成员关系
-    // （所见即所得：显示"在房间"但实际已掉线时自动拉回）
-    const me = authStore.session?.id;
-    if (m.length > 0 && me && !m.some((x) => x.userId === me)) {
-      console.warn("[StudyRoom] 心跳发现不在成员列表，自动重连…");
-      void autoReconnect();
-    }
-  } catch (err) {
-    // 后端未实现时会失败，静默处理
-    console.warn("[StudyRoom] refreshRoomData failed:", err);
+
+  // 成员与排名分开展开（allSettled）：排名接口失败不应阻断成员资格自愈判断
+  const [membersResult, rankingResult] = await Promise.allSettled([
+    studyRoomGetMembers(roomId),
+    studyRoomGetRanking(roomId),
+  ]);
+  let latestMembers: StudyRoomMember[] = [];
+  if (membersResult.status === "fulfilled") {
+    latestMembers = membersResult.value;
+    // 成员列表以 WS room:members 实时推送为主；快照非空才覆盖，避免被空数组清空乐观自己
+    if (latestMembers.length > 0) members.value = mergeMembers(latestMembers);
+  } else {
+    console.warn("[StudyRoom] 获取成员失败:", membersResult.reason);
+  }
+  if (rankingResult.status === "fulfilled") {
+    ranking.value = rankingResult.value;
+  } else {
+    console.warn("[StudyRoom] 获取排名失败:", rankingResult.reason);
+  }
+  // 成员行今日时长：服务端快照未带 todayMinutes 时用今日排名补齐
+  applyRankingToMembers();
+
+  // 掉线自愈：服务器成员列表里没有自己 → 已掉线 → 重新 join 恢复成员关系
+  // （快照为空可能只是刚创建/尚未收到校准，不误判；重开面板的在场检查会主动探活）
+  const me = authStore.session?.id;
+  if (latestMembers.length > 0 && me && !latestMembers.some((x) => x.userId === me)) {
+    console.warn("[StudyRoom] 心跳发现不在成员列表，自动重连…");
+    needsRejoin = true;
+    if (!opts.duringReconnect) void autoReconnect();
+    // duringReconnect：刚 rejoin 完快照仍缺自己，交给下一次刷新/心跳继续重试
   }
 
   // 拉取房间详情（名称/描述/房主/隐私），仅首次进入时
@@ -397,6 +728,8 @@ function startRefresh(): void {
   stopRefresh();
   // 高频纯心跳：维持 WS 在线（消息极小，不耗流量）
   heartbeatTimer = setInterval(() => {
+    // 正在重连/待 rejoin 时由 autoReconnect 统一建连，避免心跳 ping 与 rejoin 并发建连
+    if (reconnecting || needsRejoin) return;
     const roomId = currentRoom.value?.id;
     if (roomId) void studyRoomUpdateStatus(roomId).catch(() => {});
   }, HEARTBEAT_INTERVAL_MS);
@@ -420,11 +753,16 @@ function stopRefresh(): void {
 /** 切换到创建视图 */
 function goCreate(): void {
   createForm.value = { name: "", description: "", privacy: "public", password: "" };
+  pendingMembers = null;
   view.value = "create";
 }
 
 /** 切换到加入视图 */
 async function goJoin(): Promise<void> {
+  // 进入加入视图时重置上一次的密码输入状态，避免残留
+  joinPwMode.value = false;
+  joinPwInput.value = "";
+  pendingMembers = null;
   view.value = "join";
   await loadPublicRooms();
 }
@@ -459,6 +797,8 @@ async function handleCreate(): Promise<void> {
       createForm.value.description.trim(),
       password,
     );
+    // 记住加入密码（内存），掉线自动 rejoin 时复用
+    currentRoomPassword = password;
     showToast(isPrivate ? "创建成功（私密）" : "创建成功（公开）");
     await enterRoom(room);
   } catch (err) {
@@ -478,6 +818,7 @@ async function handleJoinById(): Promise<void> {
   }
   loading.value = true;
   try {
+    pendingMembers = null;
     // 先查详情判断房间是否需要密码，并拿到名称/隐私信息
     let detail: StudyRoom | null = null;
     try {
@@ -491,7 +832,10 @@ async function handleJoinById(): Promise<void> {
       showToast("该房间需要密码，请输入后加入");
       return;
     }
-    await studyRoomJoin(id, joinPwInput.value.trim());
+    const password = joinPwInput.value.trim();
+    await studyRoomJoin(id, password);
+    // 记住加入密码（内存），掉线自动 rejoin 时复用
+    currentRoomPassword = password;
     // 后端目前不返回 room 信息，前端构造最小信息
     const room: StudyRoom = {
       id,
@@ -520,6 +864,8 @@ async function handleJoinById(): Promise<void> {
 async function handleJoinFromList(room: StudyRoom): Promise<void> {
   loading.value = true;
   try {
+    currentRoomPassword = "";
+    pendingMembers = null;
     await studyRoomJoin(room.id);
     showToast("加入成功");
     await enterRoom(room);
@@ -536,22 +882,20 @@ async function handleLeave(): Promise<void> {
   if (!currentRoom.value) return;
   const roomId = currentRoom.value.id;
   loading.value = true;
+  let leftOnServer = true;
   try {
     await studyRoomLeave(roomId);
-    showToast("已退出自习室");
-    stopRefresh();
-    currentRoom.value = null;
-    members.value = [];
-    ranking.value = [];
-    isOwner.value = false;
-    pendingMembers = null;
-    view.value = "main";
-    music.setSyncEnabled(false);
-    emit("left");
   } catch (err) {
     console.warn("[StudyRoom] leave failed:", err);
-    showToast("退出失败：" + (err instanceof Error ? err.message : String(err)));
+    leftOnServer = false;
   } finally {
+    // 即使退出请求未送达（断网/WS 已断）也清理本地房间状态，避免被困在幽灵房间；
+    // 服务端在连接断开时会清理成员关系，重新 join 其他房间时也会自动移出旧房
+    if (currentRoom.value) {
+      clearRoomState();
+      showToast(leftOnServer ? "已退出自习室" : "退出请求未送达，已在本地退出自习室");
+    }
+    // currentRoom 已为空 = 退出请求在途时房间被房主解散（room:closed 已处理并提示），不重复收尾
     loading.value = false;
   }
 }
@@ -561,22 +905,27 @@ async function handleDelete(): Promise<void> {
   if (!currentRoom.value || !isOwner.value) return;
   const roomId = currentRoom.value.id;
   loading.value = true;
+  // 标记"自己正在删除"：服务器随之广播的 room:closed 由本流程收尾（提示"已删除"），不重复处理
+  deletingRoomId = roomId;
+  roomClosedDuringDelete = false;
   try {
     await studyRoomDelete(roomId);
+    clearRoomState();
     showToast("自习室已删除");
-    stopRefresh();
-    currentRoom.value = null;
-    members.value = [];
-    ranking.value = [];
-    isOwner.value = false;
-    pendingMembers = null;
-    view.value = "main";
-    music.setSyncEnabled(false);
-    emit("left");
   } catch (err) {
     console.warn("[StudyRoom] delete failed:", err);
-    showToast("删除失败：" + (err instanceof Error ? err.message : String(err)));
+    const message = errorMessage(err);
+    if (roomClosedDuringDelete || isRoomGoneError(message)) {
+      // 已收到服务器的 room:closed（删除实际已生效，只是 HTTP 响应失败/丢失）或房间已不存在：
+      // 同样退出房间视图，避免停留在幽灵房间
+      clearRoomState();
+      showToast(roomClosedDuringDelete ? "自习室已删除，已退出" : "自习室已不存在，已退出");
+    } else {
+      showToast("删除失败：" + message);
+    }
   } finally {
+    deletingRoomId = null;
+    roomClosedDuringDelete = false;
     loading.value = false;
   }
 }
@@ -638,6 +987,11 @@ function toggleSync(): void {
 
 /** 返回主视图 */
 function backToMain(): void {
+  // 从创建/加入向导返回时清掉已输入的密码，避免下次进入残留
+  createForm.value.password = "";
+  joinPwMode.value = false;
+  joinPwInput.value = "";
+  pendingMembers = null;
   view.value = "main";
 }
 

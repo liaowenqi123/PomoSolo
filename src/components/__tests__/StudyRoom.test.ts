@@ -1,5 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mount, flushPromises } from "@vue/test-utils";
+import { nextTick } from "vue";
+import { createPinia, setActivePinia, type Pinia } from "pinia";
+import { useTimerStore } from "@/stores/timer";
 
 // Mock @/api/studyRoom
 const studyRoomApi = vi.hoisted(() => ({
@@ -49,6 +52,12 @@ vi.mock("@/stores/settings", () => ({
   }),
 }));
 
+// Mock @/api/musicSync（自动重连时触发 WS 连接 / 音乐状态同步）
+const musicSyncMock = vi.hoisted(() => ({
+  musicSyncRequestState: vi.fn(),
+}));
+vi.mock("@/api/musicSync", () => musicSyncMock);
+
 // Mock @tauri-apps/api/event（ws-event 监听）
 type WsEventListener = (
   event: string,
@@ -66,9 +75,16 @@ import StudyRoom from "../StudyRoom.vue";
 
 describe("StudyRoom.vue", () => {
   let setIntervalSpy: ReturnType<typeof vi.fn>;
+  let clearIntervalSpy: ReturnType<typeof vi.spyOn>;
+  let pinia: Pinia;
 
   beforeEach(() => {
+    // 每个用例独立 Pinia（StudyRoom 会读取计时器状态并上报 presence:update）
+    pinia = createPinia();
+    setActivePinia(pinia);
     Object.values(studyRoomApi).forEach((fn) => fn.mockReset());
+    musicSyncMock.musicSyncRequestState.mockReset();
+    musicSyncMock.musicSyncRequestState.mockResolvedValue(undefined);
     eventListenMock.mockReset();
     eventListenMock.mockImplementation(() => Promise.resolve(() => {}));
     studyRoomApi.studyRoomGetActive.mockResolvedValue([]);
@@ -92,9 +108,11 @@ describe("StudyRoom.vue", () => {
     musicMock.isDj = false;
     musicMock.djName = "";
     musicMock.djUserId = null;
-    // 拦截 setInterval，避免真实 30s 定时器
-    setIntervalSpy = vi.fn(() => 0 as unknown as ReturnType<typeof setInterval>);
+    // 拦截 setInterval，避免真实 15s/5s 定时器；返回递增 id 以便断言 clearInterval 被调用
+    let intervalSeq = 0;
+    setIntervalSpy = vi.fn(() => ++intervalSeq as unknown as ReturnType<typeof setInterval>);
     globalThis.setInterval = setIntervalSpy as unknown as typeof setInterval;
+    clearIntervalSpy = vi.spyOn(globalThis, "clearInterval");
   });
 
   afterEach(() => {
@@ -102,12 +120,25 @@ describe("StudyRoom.vue", () => {
   });
 
   const mountComponent = (visible = true) =>
-    mount(StudyRoom, { props: { visible } });
+    mount(StudyRoom, { props: { visible }, global: { plugins: [pinia] } });
 
   /** 获取组件注册的 ws-event handler（未注册返回 null） */
   const getWsHandler = (): ((e: { payload: unknown }) => void) | null => {
     const call = eventListenMock.mock.calls.find((c) => c[0] === "ws-event");
     return call ? (call[1] as (e: { payload: unknown }) => void) : null;
+  };
+
+  /** 获取组件注册的任意事件 handler（如 ws-disconnected） */
+  const getEventHandler = (event: string): ((e: { payload: unknown }) => void) | null => {
+    const call = eventListenMock.mock.calls.find((c) => c[0] === event);
+    return call ? (call[1] as (e: { payload: unknown }) => void) : null;
+  };
+
+  /** 取注册的定时器回调（intervalMs：5000 心跳 / 15000 刷新） */
+  const getIntervalCallback = (intervalMs: number): (() => void) => {
+    const call = setIntervalSpy.mock.calls.find((c) => c[1] === intervalMs);
+    expect(call).toBeTruthy();
+    return call![0] as () => void;
   };
 
   /** 点击主视图『创建自习室』入口卡片 */
@@ -665,5 +696,439 @@ describe("StudyRoom.vue", () => {
     expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 5000);
     expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 15000);
     wrapper.unmount();
+  });
+
+  // ===== 自习室修复（task-17）：room:closed / 掉线自愈 / 专注状态 / 关闭重开残留 =====
+
+  it("room:closed：停止心跳/刷新、清空房间与成员、回主视图、提示被解散并关闭同步听歌", async () => {
+    const wrapper = mountComponent(true);
+    await enterRoom(wrapper);
+    expect(wrapper.find(".study-room").exists()).toBe(true);
+    const heartbeatCb = getIntervalCallback(5000);
+    const refreshCb = getIntervalCallback(15000);
+    clearIntervalSpy.mockClear();
+    const statusCallsBefore = studyRoomApi.studyRoomUpdateStatus.mock.calls.length;
+    const memberCallsBefore = studyRoomApi.studyRoomGetMembers.mock.calls.length;
+
+    await fireWs({ type: "room:closed", room_id: "abcdefgh" });
+
+    expect(wrapper.find(".study-room").exists()).toBe(false);
+    expect(wrapper.find(".study-main").exists()).toBe(true);
+    expect(wrapper.find(".study-toast").text()).toContain("解散");
+    expect(wrapper.emitted("left")).toBeTruthy();
+    expect(musicMock.setSyncEnabled).toHaveBeenCalledWith(false);
+    // 心跳/刷新定时器已清除
+    expect(clearIntervalSpy).toHaveBeenCalled();
+    // 房间相关状态清空
+    expect(wrapper.find(".member-item").exists()).toBe(false);
+    expect(wrapper.find(".current-room-card").exists()).toBe(false);
+    // 旧定时器回调即便被触发也不再发心跳/刷新
+    heartbeatCb();
+    refreshCb();
+    await flushPromises();
+    expect(studyRoomApi.studyRoomUpdateStatus.mock.calls.length).toBe(statusCallsBefore);
+    expect(studyRoomApi.studyRoomGetMembers.mock.calls.length).toBe(memberCallsBefore);
+  });
+
+  it("room:closed 携带其他房间 id 时忽略（迟到广播不误退当前房间）", async () => {
+    const wrapper = mountComponent(true);
+    await enterRoom(wrapper);
+    await fireWs({ type: "room:closed", room_id: "other-room" });
+    expect(wrapper.find(".study-room").exists()).toBe(true);
+    expect(wrapper.find(".study-main").exists()).toBe(false);
+    expect(studyRoomApi.studyRoomLeave).not.toHaveBeenCalled();
+    expect(wrapper.emitted("left")).toBeFalsy();
+  });
+
+  it("面板关闭期间收到 room:closed：重开后已在主视图并给出提示", async () => {
+    const wrapper = mountComponent(true);
+    await enterRoom(wrapper);
+    await wrapper.setProps({ visible: false });
+    await fireWs({ type: "room:closed", room_id: "abcdefgh" });
+    expect(wrapper.find(".study-room").exists()).toBe(false);
+    await wrapper.setProps({ visible: true });
+    await flushPromises();
+    expect(wrapper.find(".study-main").exists()).toBe(true);
+    expect(wrapper.find(".study-toast").text()).toContain("解散");
+  });
+
+  it("心跳刷新发现自己不在成员列表：自动重新 join 恢复成员关系（不再依赖恒空的 get_members）", async () => {
+    let memberCall = 0;
+    studyRoomApi.studyRoomGetMembers.mockImplementation(() => {
+      memberCall += 1;
+      if (memberCall === 1) return Promise.resolve([]);
+      if (memberCall === 2) {
+        return Promise.resolve([{ userId: "u-1", username: "alice", online: true }]);
+      }
+      return Promise.resolve([
+        { userId: "u-1", username: "alice", online: true },
+        { userId: "me-1", username: "me", online: true },
+      ]);
+    });
+    const wrapper = mountComponent(true);
+    await enterRoom(wrapper);
+    expect(studyRoomApi.studyRoomJoin).not.toHaveBeenCalled();
+
+    getIntervalCallback(15000)();
+    await flushPromises();
+    await flushPromises();
+
+    expect(studyRoomApi.studyRoomJoin).toHaveBeenCalledTimes(1);
+    expect(studyRoomApi.studyRoomJoin).toHaveBeenCalledWith("abcdefgh", "");
+    expect(musicSyncMock.musicSyncRequestState).toHaveBeenCalled();
+    expect(wrapper.find(".study-toast").text()).toContain("已重新连接");
+    expect(wrapper.findAll(".member-item")).toHaveLength(2);
+
+    // 成功 rejoin 后快照恢复含自己：后续刷新不再重复 join
+    getIntervalCallback(15000)();
+    await flushPromises();
+    expect(studyRoomApi.studyRoomJoin).toHaveBeenCalledTimes(1);
+  });
+
+  it("自动重连失败进入 60s 冷却后，心跳仍会再次尝试 rejoin；成功后重置冷却", async () => {
+    let memberCall = 0;
+    studyRoomApi.studyRoomGetMembers.mockImplementation(() => {
+      memberCall += 1;
+      if (memberCall === 1) return Promise.resolve([]);
+      if (memberCall === 2) {
+        return Promise.resolve([{ userId: "u-1", username: "alice", online: true }]);
+      }
+      if (memberCall === 3) {
+        return Promise.resolve([
+          { userId: "u-1", username: "alice", online: true },
+          { userId: "me-1", username: "me", online: true },
+        ]);
+      }
+      return Promise.resolve([{ userId: "u-1", username: "alice", online: true }]);
+    });
+    studyRoomApi.studyRoomJoin.mockRejectedValueOnce(new Error("WebSocket 连接失败: network"));
+    const wrapper = mountComponent(true);
+    await enterRoom(wrapper);
+
+    // 第 1 次：刷新发现缺自己 → autoReconnect 失败 → 进入冷却窗口
+    getIntervalCallback(15000)();
+    await flushPromises();
+    await flushPromises();
+    expect(studyRoomApi.studyRoomJoin).toHaveBeenCalledTimes(1);
+    expect(wrapper.find(".study-toast").text()).toContain("自动重连失败");
+
+    // 第 2 次：仍在冷却窗口内（测试瞬间未过 60s）→ 心跳刷新必须仍能再次尝试 rejoin 并成功
+    getIntervalCallback(15000)();
+    await flushPromises();
+    await flushPromises();
+    expect(studyRoomApi.studyRoomJoin).toHaveBeenCalledTimes(2);
+    expect(wrapper.find(".study-toast").text()).toContain("已重新连接");
+
+    // 第 3 次：再次掉线，join 失败。冷却若已在成功后重置，这次失败应正常提示（非静默）
+    studyRoomApi.studyRoomJoin.mockRejectedValueOnce(new Error("WebSocket 连接失败: network"));
+    getIntervalCallback(15000)();
+    await flushPromises();
+    await flushPromises();
+    expect(studyRoomApi.studyRoomJoin).toHaveBeenCalledTimes(3);
+    expect(wrapper.find(".study-toast").text()).toContain("自动重连失败");
+  });
+
+  it("重新打开面板：成员快照为空也主动 join 探活（修复 get_members 恒空导致的自愈死代码）", async () => {
+    const wrapper = mountComponent(true);
+    await enterRoom(wrapper); // getMembers 默认返回 []
+    studyRoomApi.studyRoomJoin.mockClear();
+    await wrapper.setProps({ visible: false });
+    await wrapper.setProps({ visible: true });
+    await flushPromises();
+    await flushPromises();
+    expect(studyRoomApi.studyRoomJoin).toHaveBeenCalledTimes(1);
+    expect(studyRoomApi.studyRoomJoin).toHaveBeenCalledWith("abcdefgh", "");
+    expect(wrapper.find(".study-room").exists()).toBe(true);
+  });
+
+  it("rejoin 时房间已不存在：自动退出房间并提示（不困在幽灵房间）", async () => {
+    let memberCall = 0;
+    studyRoomApi.studyRoomGetMembers.mockImplementation(() => {
+      memberCall += 1;
+      if (memberCall === 1) return Promise.resolve([]);
+      return Promise.resolve([{ userId: "u-1", username: "alice", online: true }]);
+    });
+    studyRoomApi.studyRoomJoin.mockRejectedValue(new Error("房间不存在"));
+    const wrapper = mountComponent(true);
+    await enterRoom(wrapper);
+
+    getIntervalCallback(15000)();
+    await flushPromises();
+    await flushPromises();
+
+    expect(studyRoomApi.studyRoomJoin).toHaveBeenCalledTimes(1);
+    expect(wrapper.find(".study-room").exists()).toBe(false);
+    expect(wrapper.find(".study-main").exists()).toBe(true);
+    expect(wrapper.find(".study-toast").text()).toContain("已退出");
+    expect(wrapper.emitted("left")).toBeTruthy();
+  });
+
+  it("专注状态由计时器上报：进入房间上报 focusing，15s 刷新与 5s 心跳只发 ping 不重置为 idle", async () => {
+    const timer = useTimerStore();
+    timer.phase = "running";
+    timer.mode = "work";
+    const wrapper = mountComponent(true);
+    await enterRoom(wrapper);
+
+    // 进入房间后上报真实状态 focusing
+    expect(studyRoomApi.studyRoomUpdateStatus).toHaveBeenCalledWith("abcdefgh", "focusing");
+    // 乐观成员行中自己的状态与计时器一致
+    const selfItem = wrapper.findAll(".member-item").find((e) => e.text().includes("me"));
+    expect(selfItem?.text()).toContain("专注中");
+
+    // 15s 刷新：只发 ping（单参数），不再携带 idle/任何状态
+    studyRoomApi.studyRoomUpdateStatus.mockClear();
+    getIntervalCallback(15000)();
+    await flushPromises();
+    const refreshCalls = studyRoomApi.studyRoomUpdateStatus.mock.calls;
+    expect(refreshCalls.length).toBeGreaterThan(0);
+    expect(refreshCalls.every((c) => c.length === 1)).toBe(true);
+    expect(refreshCalls.some((c) => c[0] === "abcdefgh")).toBe(true);
+
+    // 5s 心跳：同样只发 ping，不改专注状态
+    studyRoomApi.studyRoomUpdateStatus.mockClear();
+    getIntervalCallback(5000)();
+    expect(studyRoomApi.studyRoomUpdateStatus).toHaveBeenCalledWith("abcdefgh");
+    expect(studyRoomApi.studyRoomUpdateStatus.mock.calls.every((c) => c.length === 1)).toBe(true);
+  });
+
+  it("计时器开始/暂停/休息切换时实时上报 focusing / idle / short_break", async () => {
+    const timer = useTimerStore();
+    const wrapper = mountComponent(true);
+    await enterRoom(wrapper);
+    studyRoomApi.studyRoomUpdateStatus.mockClear();
+
+    timer.mode = "work";
+    timer.phase = "running";
+    await nextTick();
+    await flushPromises();
+    expect(studyRoomApi.studyRoomUpdateStatus).toHaveBeenCalledWith("abcdefgh", "focusing");
+
+    studyRoomApi.studyRoomUpdateStatus.mockClear();
+    timer.phase = "paused";
+    await nextTick();
+    await flushPromises();
+    expect(studyRoomApi.studyRoomUpdateStatus).toHaveBeenCalledWith("abcdefgh", "idle");
+
+    studyRoomApi.studyRoomUpdateStatus.mockClear();
+    timer.mode = "break";
+    timer.phase = "running";
+    await nextTick();
+    await flushPromises();
+    expect(studyRoomApi.studyRoomUpdateStatus).toHaveBeenCalledWith("abcdefgh", "short_break");
+  });
+
+  it("room:members 携带 status/todayMinutes 时成员行展示真实数据，后续快照缺字段时保留已知值", async () => {
+    const wrapper = mountComponent(true);
+    await enterRoom(wrapper);
+    await fireWs({
+      type: "room:members",
+      members: [
+        { userId: "u-1", username: "alice", online: true, status: "focusing", todayMinutes: 45 },
+        { userId: "u-2", username: "bob", online: true, status: "short_break", todayMinutes: 90 },
+      ],
+    });
+    let items = wrapper.findAll(".member-item");
+    expect(items[0].text()).toContain("专注中");
+    expect(items[0].find(".member-time").text()).toBe("45 分钟");
+    expect(items[1].text()).toContain("短休息");
+    expect(items[1].find(".member-time").text()).toBe("1 小时 30 分钟");
+
+    // 服务器当前协议快照不带 status/todayMinutes：不得把已知状态/时长清掉
+    await fireWs({
+      type: "room:members",
+      members: [
+        { userId: "u-1", username: "alice", online: true },
+        { userId: "u-2", username: "bob", online: true },
+      ],
+    });
+    items = wrapper.findAll(".member-item");
+    expect(items[0].text()).toContain("专注中");
+    expect(items[0].find(".member-time").text()).toBe("45 分钟");
+    expect(items[1].text()).toContain("短休息");
+    expect(items[1].find(".member-time").text()).toBe("1 小时 30 分钟");
+  });
+
+  it("成员行今日时长可由今日排名补齐（服务端 room:members 无 todayMinutes 时）并随排名刷新", async () => {
+    studyRoomApi.studyRoomGetMembers.mockResolvedValue([
+      { userId: "u-1", username: "alice", online: true },
+      { userId: "me-1", username: "me", online: true },
+    ]);
+    studyRoomApi.studyRoomGetRanking.mockResolvedValue([
+      { username: "alice", todayMinutes: 50, rank: 1 },
+    ]);
+    const wrapper = mountComponent(true);
+    await enterRoom(wrapper);
+    const alice = wrapper.findAll(".member-item").find((e) => e.text().includes("alice"));
+    expect(alice?.find(".member-time").text()).toBe("50 分钟");
+
+    studyRoomApi.studyRoomGetRanking.mockResolvedValue([
+      { username: "alice", todayMinutes: 75, rank: 1 },
+    ]);
+    getIntervalCallback(15000)();
+    await flushPromises();
+    const aliceAfter = wrapper.findAll(".member-item").find((e) => e.text().includes("alice"));
+    expect(aliceAfter?.find(".member-time").text()).toBe("1 小时 15 分钟");
+  });
+
+  it("密码房间掉线重连时复用加入密码 rejoin", async () => {
+    studyRoomApi.studyRoomGetDetail.mockResolvedValue({
+      id: "secret-room",
+      name: "秘密自习室",
+      hasPassword: true,
+      isPublic: false,
+      ownerId: "other-1",
+    });
+    const wrapper = mountComponent(true);
+    await clickJoinCard(wrapper);
+    await flushPromises();
+    await wrapper.find(".study-join .input-with-btn input.form-input").setValue("secret-room");
+    await wrapper.find(".study-join .input-with-btn .btn-primary").trigger("click");
+    await flushPromises();
+    await wrapper.find(".join-pw-group input[type=password]").setValue("8888");
+    await wrapper.find(".study-join .input-with-btn .btn-primary").trigger("click");
+    await flushPromises();
+    expect(studyRoomApi.studyRoomJoin).toHaveBeenCalledWith("secret-room", "8888");
+    expect(wrapper.find(".study-room").exists()).toBe(true);
+
+    studyRoomApi.studyRoomJoin.mockClear();
+    // 重开面板：成员快照为空 → 主动 join 探活，必须复用记住的加入密码
+    await wrapper.setProps({ visible: false });
+    await wrapper.setProps({ visible: true });
+    await flushPromises();
+    await flushPromises();
+    expect(studyRoomApi.studyRoomJoin).toHaveBeenCalledWith("secret-room", "8888");
+  });
+
+  it("关闭弹窗再打开：向导视图回到主视图，创建密码输入不残留", async () => {
+    const wrapper = mountComponent(true);
+    await clickCreateCard(wrapper);
+    await wrapper.find(".study-create input.form-input").setValue("R");
+    await wrapper.findAll(".privacy-option")[1].trigger("click");
+    await wrapper.find(".study-create input[type=password]").setValue("8888");
+    await wrapper.setProps({ visible: false });
+    await wrapper.setProps({ visible: true });
+    await flushPromises();
+    // 未进入房间 → 关闭后回到主视图
+    expect(wrapper.find(".study-main").exists()).toBe(true);
+    await clickCreateCard(wrapper);
+    await wrapper.findAll(".privacy-option")[1].trigger("click");
+    const pwInput = wrapper.find(".study-create input[type=password]");
+    expect((pwInput.element as HTMLInputElement).value).toBe("");
+  });
+
+  it("加入密码输入在关闭弹窗后不残留（重开需重新输入密码）", async () => {
+    studyRoomApi.studyRoomGetDetail.mockResolvedValue({
+      id: "secret-room",
+      name: "秘密自习室",
+      hasPassword: true,
+      isPublic: false,
+    });
+    const wrapper = mountComponent(true);
+    await clickJoinCard(wrapper);
+    await flushPromises();
+    await wrapper.find(".study-join .input-with-btn input.form-input").setValue("secret-room");
+    await wrapper.find(".study-join .input-with-btn .btn-primary").trigger("click");
+    await flushPromises();
+    await wrapper.find(".join-pw-group input[type=password]").setValue("8888");
+
+    await wrapper.setProps({ visible: false });
+    await wrapper.setProps({ visible: true });
+    await flushPromises();
+    expect(wrapper.find(".study-main").exists()).toBe(true);
+
+    await clickJoinCard(wrapper);
+    await flushPromises();
+    expect(wrapper.find(".join-pw-group").exists()).toBe(false);
+    await wrapper.find(".study-join .input-with-btn input.form-input").setValue("secret-room");
+    await wrapper.find(".study-join .input-with-btn .btn-primary").trigger("click");
+    await flushPromises();
+    // 仍应先要求输入密码，而不是带旧密码直接加入
+    expect(studyRoomApi.studyRoomJoin).not.toHaveBeenCalled();
+    const pwInput = wrapper.find(".join-pw-group input[type=password]");
+    expect((pwInput.element as HTMLInputElement).value).toBe("");
+  });
+
+  it("WS 断开后（ws-disconnected）：心跳刷新路径立即尝试 rejoin（无需等 3s 定时器）", async () => {
+    const wrapper = mountComponent(true);
+    await enterRoom(wrapper);
+    const disconnectedHandler = getEventHandler("ws-disconnected");
+    expect(disconnectedHandler).toBeTruthy();
+    await disconnectedHandler!({ payload: null });
+    await flushPromises();
+
+    getIntervalCallback(15000)();
+    await flushPromises();
+    await flushPromises();
+    expect(studyRoomApi.studyRoomJoin).toHaveBeenCalledWith("abcdefgh", "");
+    // 清理也许已排期的 3s 重连定时器，避免跨用例触发
+    wrapper.unmount();
+  });
+
+  it("ws-disconnected 带 kicked=true：直接退出房间（PWA 同账号互踢），不自动 rejoin", async () => {
+    const wrapper = mountComponent(true);
+    await enterRoom(wrapper);
+    const disconnectedHandler = getEventHandler("ws-disconnected");
+    expect(disconnectedHandler).toBeTruthy();
+    await disconnectedHandler!({ payload: { kicked: true } });
+    await flushPromises();
+    expect(wrapper.find(".study-main").exists()).toBe(true);
+    expect(wrapper.find(".study-toast").text()).toContain("其他设备登录");
+    expect(studyRoomApi.studyRoomJoin).not.toHaveBeenCalled();
+  });
+
+  it("房主自己删除房间：若先收到 room:closed 广播也不重复提示/重复 emit left", async () => {
+    studyRoomApi.studyRoomGetDetail.mockResolvedValue({
+      id: "abcdefgh",
+      name: "R",
+      ownerId: "me-1",
+    });
+    let resolveDelete!: (v: boolean) => void;
+    studyRoomApi.studyRoomDelete.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveDelete = resolve;
+        }),
+    );
+    const wrapper = mountComponent(true);
+    await enterRoom(wrapper);
+    await wrapper.find(".btn-danger-outline").trigger("click");
+    await flushPromises();
+    // 删除请求进行中，服务器的 room:closed 先到 → 由 handleDelete 收尾，不立即退出
+    await fireWs({ type: "room:closed", room_id: "abcdefgh" });
+    expect(wrapper.find(".study-room").exists()).toBe(true);
+    resolveDelete(true);
+    await flushPromises();
+    expect(wrapper.find(".study-main").exists()).toBe(true);
+    expect(wrapper.find(".study-toast").text()).toContain("已删除");
+    expect(wrapper.emitted("left")).toHaveLength(1);
+  });
+
+  it("房主删除时 room:closed 已到但删除响应失败：仍退出房间（不留幽灵房间）", async () => {
+    studyRoomApi.studyRoomGetDetail.mockResolvedValue({
+      id: "abcdefgh",
+      name: "R",
+      ownerId: "me-1",
+    });
+    let rejectDelete!: (e: Error) => void;
+    studyRoomApi.studyRoomDelete.mockImplementation(
+      () =>
+        new Promise<boolean>((_resolve, reject) => {
+          rejectDelete = reject;
+        }),
+    );
+    const wrapper = mountComponent(true);
+    await enterRoom(wrapper);
+    await wrapper.find(".btn-danger-outline").trigger("click");
+    await flushPromises();
+    // 服务器已删房并推送 room:closed，但 HTTP 响应随后失败
+    await fireWs({ type: "room:closed", room_id: "abcdefgh" });
+    expect(wrapper.find(".study-room").exists()).toBe(true);
+    rejectDelete(new Error("network timeout"));
+    await flushPromises();
+    expect(wrapper.find(".study-room").exists()).toBe(false);
+    expect(wrapper.find(".study-main").exists()).toBe(true);
+    expect(wrapper.find(".study-toast").text()).toContain("已删除");
+    expect(wrapper.emitted("left")).toHaveLength(1);
   });
 });

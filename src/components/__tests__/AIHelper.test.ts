@@ -410,6 +410,26 @@ describe("AIHelper.vue", () => {
     expect(aiGeneratePlanMock).not.toHaveBeenCalled();
   });
 
+  it("中文输入法选词回车（isComposing / keyCode 229）不应触发生成", async () => {
+    aiGeneratePlanMock.mockResolvedValue({
+      success: true,
+      data: { plan: [] },
+    });
+    const wrapper = mountComponent();
+    await wrapper.find(".ai-input").setValue("复习高数");
+    await wrapper.find(".ai-input").trigger("keydown", {
+      key: "Enter",
+      shiftKey: false,
+      isComposing: true,
+    });
+    // 兼容只上报 keyCode=229 的旧 WebView/浏览器
+    const legacy = new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true });
+    Object.defineProperty(legacy, "keyCode", { value: 229 });
+    await wrapper.find(".ai-input").element.dispatchEvent(legacy);
+    await wrapper.vm.$nextTick();
+    expect(aiGeneratePlanMock).not.toHaveBeenCalled();
+  });
+
   // ===== 错误处理 =====
 
   it("生成失败（success=false）应显示后端返回的错误信息", async () => {

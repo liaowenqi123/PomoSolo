@@ -38,6 +38,9 @@ pub struct CurrentSong {
 pub struct ChartsState {
     /// 内部可变状态（包含下载器路径、API Key、队列等）
     pub inner: tokio::sync::Mutex<ChartsInner>,
+    /// 认证代际：登录/登出/切模式时递增，用于阻止迟到的 admin Key 同步
+    /// 在登出/换普通账号后又把旧 Key 写回内存（TOCTOU）。
+    pub auth_epoch: std::sync::atomic::AtomicU64,
 }
 
 pub struct ChartsInner {
@@ -63,6 +66,7 @@ impl ChartsState {
                 current_song: None,
                 queue: VecDeque::new(),
             }),
+            auth_epoch: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }

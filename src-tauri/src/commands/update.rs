@@ -998,11 +998,25 @@ async fn run_download_task(app: AppHandle) {
             fail_download(&app, &dest, format!("下载更新返回 HTTP {}", status)).await;
             return;
         };
+        if update_download_exceeds_limit(offset, 0, total) {
+            drop(file);
+            fail_download(
+                &app,
+                &dest,
+                format!(
+                    "安装包超过大小上限（{} MB），已中止下载",
+                    MAX_UPDATE_DOWNLOAD_BYTES / (1024 * 1024)
+                ),
+            )
+            .await;
+            return;
+        }
         update_download_session(offset, total).await;
 
         let mut stream = resp.bytes_stream();
         // 流式下载：每分块写入后提交偏移；notify 唤醒（暂停/取消）立即中断
         let mut stream_err: Option<String> = None;
+        let mut fatal_err: Option<String> = None;
         loop {
             let chunk = tokio::select! {
                 c = stream.next() => c,
@@ -1019,6 +1033,14 @@ async fn run_download_task(app: AppHandle) {
                     if paused.load(Ordering::SeqCst) {
                         drop(file);
                         return; // 暂停：已写分块完整，文件状态一致
+                    }
+                    if update_download_exceeds_limit(offset, data.len(), total) {
+                        drop(file);
+                        fatal_err = Some(format!(
+                            "安装包超过大小上限（{} MB），已中止下载",
+                            MAX_UPDATE_DOWNLOAD_BYTES / (1024 * 1024)
+                        ));
+                        break;
                     }
                     if let Err(e) = file.write_all(&data).await {
                         drop(file);
@@ -1062,6 +1084,10 @@ async fn run_download_task(app: AppHandle) {
         if paused.load(Ordering::SeqCst) {
             return;
         }
+        if let Some(e) = fatal_err {
+            fail_download(&app, &dest, e).await;
+            return;
+        }
         // 下载完整 → 收尾（验签 → 留存 → 安装）
         if total > 0 && offset >= total {
             finish_download(&app, &dest, &version, &signature).await;
@@ -1093,6 +1119,16 @@ async fn run_download_task(app: AppHandle) {
 /// 且带宽仅 3Mbps，约 18MB 安装包下载需 1 分钟左右，网络瞬断/提前断流时若无自动重试
 /// 只能报错让用户手动再点（"偶尔报错"）。这里对瞬态失败做有限次自动重试。
 const MAX_DOWNLOAD_ATTEMPTS: u32 = 3;
+
+/// HTTP 更新下载的累计字节上限（安装包约 18MB；200MB 与种子下载上限一致，
+/// 防止被控更新源/异常响应无限制写盘）。
+const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
+
+/// 纯函数：判断本次下载是否超出大小上限（early 的 total 或已写字节 + 新分块）。
+fn update_download_exceeds_limit(offset: u64, incoming: usize, total: u64) -> bool {
+    total > MAX_UPDATE_DOWNLOAD_BYTES
+        || offset.saturating_add(incoming as u64) > MAX_UPDATE_DOWNLOAD_BYTES
+}
 
 /// 重试退避秒数（第 1 次失败后等 2s，第 2 次失败后等 4s）
 fn backoff_secs(attempt: u32) -> u64 {
@@ -2344,6 +2380,35 @@ mod tests {
     fn test_max_download_attempts_limited() {
         // 初始 1 次 + 自动重试 2 次，保证重试次数有限（不会无限重试拖垮慢速链路）
         assert_eq!(MAX_DOWNLOAD_ATTEMPTS, 3);
+    }
+
+    #[test]
+    fn test_update_download_size_limit() {
+        // 正常安装包（约 18MB）与恰好到上限：允许
+        assert!(!update_download_exceeds_limit(0, 18 * 1024 * 1024, 18 * 1024 * 1024));
+        assert!(!update_download_exceeds_limit(
+            MAX_UPDATE_DOWNLOAD_BYTES - 1024,
+            1024,
+            MAX_UPDATE_DOWNLOAD_BYTES
+        ));
+        // content-length 声明超上限：拒绝
+        assert!(update_download_exceeds_limit(
+            0,
+            0,
+            MAX_UPDATE_DOWNLOAD_BYTES + 1
+        ));
+        // 无 content-length（total=0）时，按已写字节 + 分块拦截
+        assert!(update_download_exceeds_limit(
+            MAX_UPDATE_DOWNLOAD_BYTES - 1024,
+            1025,
+            0
+        ));
+        // 已写偏移本身异常大时也拒绝
+        assert!(update_download_exceeds_limit(
+            MAX_UPDATE_DOWNLOAD_BYTES + 1,
+            0,
+            0
+        ));
     }
 
     #[tokio::test]

@@ -29,7 +29,12 @@ export interface Session {
 /** 本地凭据记录（与 Rust `cloud_auth::Credentials` 对应） */
 export interface Credentials {
   username: string;
-  /** AES-GCM 加密后的密码（base64），由后端处理；前端读取时仍为加密态 */
+  /**
+   * 后端解密后的明文密码，仅用于「记住密码」回填登录表单（仅经 IPC 返回，不落盘）。
+   * 只在保存过凭据时存在；后端解密失败时可能为 undefined。
+   */
+  password?: string;
+  /** AES-GCM 加密后的密码（base64）；仅用于诊断/兼容，前端不应尝试解密 */
   passwordEncrypted?: string;
   /** 客户端标识 */
   clientId?: string;
@@ -78,6 +83,7 @@ export function saveCredentials(
 
 /**
  * 读取本地凭据。返回 null 表示无凭据。
+ * 保存过「记住密码」时，后端会同时返回解密后的 `password` 供表单回填。
  * 后端：`load_credentials() -> Result<Option<Credentials>, String>`
  */
 export function loadCredentials(): Promise<Credentials | null> {

@@ -59,6 +59,21 @@ describe("api/auth", () => {
     expect(result).toBeNull();
   });
 
+  it("loadCredentials 应透传后端解密的 password 字段（记住密码回填用）", async () => {
+    const saved = {
+      username: "alice",
+      password: "secret123",
+      passwordEncrypted: "cipher",
+      autoLogin: true,
+    };
+    invokeMock.mockResolvedValue(saved);
+
+    const result = await loadCredentials();
+
+    expect(result).toEqual(saved);
+    expect(result?.password).toBe("secret123");
+  });
+
   it("clearCredentials 应调用 invoke('clear_credentials') 无参数", async () => {
     invokeMock.mockResolvedValue(undefined);
 

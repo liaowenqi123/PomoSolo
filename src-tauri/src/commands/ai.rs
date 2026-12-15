@@ -2,8 +2,9 @@
 //!
 //! 对接前端 src/api/ai.ts，提供番茄钟计划生成能力。
 //! 真实调用 DeepSeek API（与旧版 Electron aiAssistant.js 对齐）：
-//! - API Key 优先取 ChartsState 内存（云端登录 / save_api_key 时注入），
-//!   其次读 data.json 的 apiKey（本地模式持久化），并回注内存供下载器复用。
+//! - API Key 优先取 ChartsState 内存（云端 admin 登录 / save_api_key 时注入）；
+//!   仅本地模式才回退 data.json 的 apiKey（持久化），并回注内存供下载器复用。
+//!   云端模式下登出/换普通账号后内存 Key 会被清空，不得复用 data.json 里残留的本地 Key。
 //! - 响应解析容错：支持纯 JSON、```json 代码块、以及混在文字中的 JSON。
 
 use serde::{Deserialize, Serialize};
@@ -108,33 +109,118 @@ pub async fn ai_generate_plan(app: AppHandle, input: String) -> Result<AiGenerat
     }
 }
 
-/// 获取 DeepSeek API Key：先查 ChartsState 内存，再读 data.json（并回注内存）
+/// 按当前模式选择可用的 DeepSeek API Key（纯函数，便于单测）。
+///
+/// - 内存 Key 优先（云端 admin 注入 / 本地 save_api_key 注入）；
+/// - 仅 `local` 模式允许回退 data.json 中持久化的 Key；
+/// - `cloud` 模式不读 data.json：登出 / 换普通账号后，data.json 里即使残留旧的本地 Key
+///   也不得被 AI 助手继续使用。
+fn select_api_key(memory: Option<&str>, mode: &str, persisted: Option<&str>) -> Option<String> {
+    let non_empty = |s: &str| !s.is_empty();
+    if let Some(k) = memory {
+        if non_empty(k) {
+            return Some(k.to_string());
+        }
+    }
+    if mode == "local" {
+        if let Some(k) = persisted {
+            if non_empty(k) {
+                return Some(k.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 获取 DeepSeek API Key：
+/// 1. 先查 ChartsState 内存；
+/// 2. 仅本地模式回退 data.json 的 apiKey，并回注内存供下载器复用；
+/// 3. 云端模式且内存为空 → 无可用的 Key（不复用本地残留）。
 async fn resolve_api_key(app: &AppHandle) -> Option<String> {
-    // 1. ChartsState 内存（云端登录 admin 拉取 / save_api_key / charts_set_api_key 注入）
-    {
+    // 1. ChartsState 内存（云端 admin 拉取 / save_api_key / charts_set_api_key 注入）
+    let memory_key = {
         let charts_state = app.state::<crate::state::ChartsState>();
         let guard = charts_state.inner.lock().await;
-        if let Some(k) = guard.api_key.as_ref() {
-            if !k.is_empty() {
-                return Some(k.clone());
-            }
-        }
+        guard.api_key.clone()
+    };
+
+    // 2. 读取 API 模式与本地持久化 Key（data.json 可能不存在，按默认云端处理）
+    let data = crate::modules::data_manager::read_data(app).ok();
+    let mode = data
+        .as_ref()
+        .and_then(|d| d.get("apiMode").and_then(|v| v.as_str()))
+        .unwrap_or("cloud")
+        .to_string();
+    let persisted_key = data
+        .as_ref()
+        .and_then(|d| d.get("apiKey").and_then(|v| v.as_str()))
+        .map(|s| s.to_string());
+
+    let key = select_api_key(memory_key.as_deref(), &mode, persisted_key.as_deref())?;
+
+    // 本地模式从 data.json 恢复时回注内存，供下载器（ChartsState）复用
+    if mode == "local" && memory_key.as_deref() != Some(key.as_str()) {
+        let charts_state = app.state::<crate::state::ChartsState>();
+        let mut guard = charts_state.inner.lock().await;
+        guard.api_key = Some(key.clone());
     }
 
-    // 2. data.json 的 apiKey（本地模式持久化），回注内存供下载器等复用
-    if let Ok(data) = crate::modules::data_manager::read_data(app) {
-        if let Some(k) = data.get("apiKey").and_then(|v| v.as_str()) {
-            if !k.is_empty() {
-                let key = k.to_string();
-                let charts_state = app.state::<crate::state::ChartsState>();
-                let mut guard = charts_state.inner.lock().await;
-                guard.api_key = Some(key.clone());
-                return Some(key);
-            }
-        }
+    Some(key)
+}
+
+#[cfg(test)]
+mod api_key_resolution_tests {
+    use super::select_api_key;
+
+    #[test]
+    fn test_cloud_mode_uses_memory_key_only() {
+        // 云端 admin：内存 Key 可用
+        assert_eq!(
+            select_api_key(Some("sk-admin"), "cloud", Some("sk-local-old")),
+            Some("sk-admin".to_string())
+        );
+        // 云端模式内存为空：即使 data.json 残留本地 Key，也不得复用
+        assert_eq!(
+            select_api_key(None, "cloud", Some("sk-local-old")),
+            None
+        );
+        assert_eq!(
+            select_api_key(Some(""), "cloud", Some("sk-local-old")),
+            None
+        );
     }
 
-    None
+    #[test]
+    fn test_cloud_mode_after_logout_or_regular_account_has_no_key() {
+        // 登出 / 换普通账号后：ChartsState 内存 Key 已清空，data.json 残留 Key 不生效
+        assert_eq!(
+            select_api_key(None, "cloud", Some("sk-admin-old")),
+            None,
+            "登出后 AI 不应继续使用旧 Key"
+        );
+    }
+
+    #[test]
+    fn test_local_mode_falls_back_to_persisted_key() {
+        assert_eq!(
+            select_api_key(None, "local", Some("sk-local")),
+            Some("sk-local".to_string())
+        );
+        assert_eq!(
+            select_api_key(Some(""), "local", Some("sk-local")),
+            Some("sk-local".to_string())
+        );
+        assert_eq!(select_api_key(None, "local", Some("")), None);
+        assert_eq!(select_api_key(None, "local", None), None);
+    }
+
+    #[test]
+    fn test_memory_key_takes_precedence_in_local_mode() {
+        assert_eq!(
+            select_api_key(Some("sk-memory"), "local", Some("sk-disk")),
+            Some("sk-memory".to_string())
+        );
+    }
 }
 
 /// 调用 DeepSeek Chat Completions API

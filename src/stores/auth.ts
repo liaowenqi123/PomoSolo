@@ -22,6 +22,7 @@ import {
   cloudGetSession,
   cloudTestConnection,
   saveCredentials,
+  loadCredentials,
   clearCredentials,
   getApiKey,
   saveApiKey,
@@ -45,6 +46,8 @@ export const useAuthStore = defineStore("auth", () => {
   const connectionOk = ref<boolean | null>(null);
   /** 最近一次错误信息 */
   const lastError = ref<string | null>(null);
+  /** 本地保存的登录凭据（记住密码时用于回填表单；仅内存缓存，不写入前端持久化存储） */
+  const savedCredentials = ref<Credentials | null>(null);
 
   // ===== Getters =====
 
@@ -80,6 +83,8 @@ export const useAuthStore = defineStore("auth", () => {
         await tryLoadLocalApiKey();
       } else {
         await restoreSession();
+        // 读取"记住密码"凭据，供 AuthPanel 回填登录表单（自动登录仍由后端 cloud_get_session 负责）
+        await loadSavedCredentials();
       }
     } finally {
       loading.value = false;
@@ -123,6 +128,23 @@ export const useAuthStore = defineStore("auth", () => {
   }
 
   /**
+   * 读取本地保存的登录凭据（「记住密码」回填表单用）。
+   *
+   * 密码由 Rust 端解密后经 IPC 返回，仅缓存在内存中，不写入前端持久化存储。
+   * 读取失败（无凭据/解密失败/命令不可用）返回 null，不影响登录流程。
+   */
+  async function loadSavedCredentials(): Promise<Credentials | null> {
+    try {
+      const cred = await loadCredentials();
+      savedCredentials.value = cred && cred.username ? cred : null;
+      return savedCredentials.value;
+    } catch (err) {
+      console.warn("[auth] loadSavedCredentials failed:", err);
+      return null;
+    }
+  }
+
+  /**
    * 恢复云端会话。
    *
    * 后端 cloud_get_session 已实现自动登录：
@@ -139,6 +161,9 @@ export const useAuthStore = defineStore("auth", () => {
       }
     } catch (err) {
       console.warn("[auth] restoreSession failed:", err);
+      // 断网/超时/5xx 等临时故障：后端已保留本地凭据，这里只展示可重试错误；
+      // 不能据此判定"账号失效"（不清 session / 本地凭据），由用户稍后重试。
+      lastError.value = err instanceof Error ? err.message : String(err);
     }
   }
 
@@ -152,6 +177,8 @@ export const useAuthStore = defineStore("auth", () => {
     mode.value = newMode;
     session.value = null;
     localApiKey.value = null;
+    savedCredentials.value = null;
+    lastError.value = null;
 
     try {
       await setApiMode(newMode);
@@ -193,10 +220,19 @@ export const useAuthStore = defineStore("auth", () => {
       const result = await cloudLogin(username, password);
       if (result.success && result.user) {
         session.value = result.user;
-        if (rememberPassword) {
+        // 自动登录依赖本地保存的凭据：单独勾选"自动登录"时也必须保存
+        const shouldRemember = rememberPassword || autoLogin;
+        if (shouldRemember) {
           await saveCredentials(username, password, autoLogin).catch((e) =>
             console.warn("[auth] saveCredentials failed:", e),
           );
+          savedCredentials.value = { username, password, autoLogin };
+        } else {
+          // 未勾选记住密码：清掉旧凭据，避免下次启动仍自动填充/自动登录
+          await clearCredentials().catch((e) =>
+            console.warn("[auth] clearCredentials failed:", e),
+          );
+          savedCredentials.value = null;
         }
         // 登录成功后重新测试连接，避免冷启动期误判为"连接失败"
         void testConnection();
@@ -238,11 +274,18 @@ export const useAuthStore = defineStore("auth", () => {
   async function logout(): Promise<void> {
     try {
       await cloudLogout();
-      await clearCredentials();
     } catch (err) {
       console.warn("[auth] logout failed:", err);
     } finally {
+      // 即使通知服务器失败，也必须清掉本地记住的密码，避免下次启动仍可自动登录/回填
+      await clearCredentials().catch((e) => console.warn("[auth] clearCredentials failed:", e));
       session.value = null;
+      savedCredentials.value = null;
+      lastError.value = null;
+      // 兜底：确保 ChartsState 内存中的 DeepSeek Key 被清空（后端 cloud_logout 也会清）
+      await chartsSetApiKey("").catch((e) =>
+        console.warn("[auth] logout clear charts api key failed:", e),
+      );
     }
   }
 
@@ -288,6 +331,7 @@ export const useAuthStore = defineStore("auth", () => {
     loading,
     connectionOk,
     lastError,
+    savedCredentials,
     // getters
     isLoggedIn,
     isLocalMode,
@@ -298,6 +342,7 @@ export const useAuthStore = defineStore("auth", () => {
     loadMode,
     testConnection,
     tryLoadLocalApiKey,
+    loadSavedCredentials,
     restoreSession,
     switchMode,
     login,

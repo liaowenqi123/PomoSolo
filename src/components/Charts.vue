@@ -23,6 +23,13 @@ const currentSource = ref<ChartSource>("netease");
 const isLoading = ref(false);
 const songs = ref<ChartSong[]>([]);
 const errorMsg = ref<string | null>(null);
+/** 当前 songs 实际对应的榜单源，用于切源/重开时判断是否需要重新拉取 */
+const loadedSource = ref<ChartSource | null>(null);
+/**
+ * 榜单请求序号：每次发起请求 / 弹窗关闭时递增。
+ * 只有序号仍为最新的响应才允许回写，旧请求（含切源前、关闭前的在途请求）一律丢弃。
+ */
+let chartsRequestSeq = 0;
 const downloadMode = ref(false);
 const queue = useDownloadQueue();
 const toast = ref<{ message: string; type: "success" | "error" | "info" } | null>(null);
@@ -51,23 +58,34 @@ function showToast(message: string, type: "success" | "error" | "info" = "info")
 }
 
 async function fetchCharts() {
-  if (isLoading.value) return;
+  // 允许后发覆盖：加载中切换源/手动刷新也发起新请求，旧响应由序号校验丢弃。
+  const seq = ++chartsRequestSeq;
+  const source = currentSource.value;
   isLoading.value = true;
   errorMsg.value = null;
   try {
-    const result = await chartsFetch(currentSource.value);
-    if (result.success && result.songs && result.songs.length > 0) {
-      songs.value = result.songs;
+    const result = await chartsFetch(source);
+    // 过期响应（已切源或弹窗已关闭）：不得回写，也不得改动 loading/错误态
+    if (seq !== chartsRequestSeq) return;
+    loadedSource.value = source;
+    if (result.success) {
+      // 成功返回空列表：展示空态「暂无数据」，不误报为错误
+      songs.value = result.songs ?? [];
     } else {
       songs.value = [];
       errorMsg.value = result.error || "获取榜单失败";
     }
   } catch (e) {
+    if (seq !== chartsRequestSeq) return;
     console.error("[Charts] 获取榜单失败:", e);
+    loadedSource.value = source;
     errorMsg.value = "网络请求失败，请检查网络连接";
     songs.value = [];
   } finally {
-    isLoading.value = false;
+    // 只有最新请求能结束 loading；旧请求结束时不能把新请求的 loading 提前关掉
+    if (seq === chartsRequestSeq) {
+      isLoading.value = false;
+    }
   }
 }
 
@@ -158,9 +176,40 @@ function handleBackdropClick(e: MouseEvent) {
   }
 }
 
+/**
+ * Esc 层级：免责声明 / 下载弹窗优先于榜单本体。
+ * 在 window 捕获阶段拦截，避免 App.vue 的全局 Esc 把底层榜单一起关掉。
+ */
+function handleEscCapture(e: KeyboardEvent) {
+  if (e.key !== "Escape") return;
+  if (e.isComposing || e.keyCode === 229) return;
+  // 下载弹窗打开时由 DownloadDialog 自己处理 Esc
+  if (showDownloadDialog.value) return;
+  if (!showDisclaimer.value) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  cancelDisclaimer();
+}
+
+/**
+ * 组件本地键盘兜底：元素未挂到 document 时事件不会冒泡到 window，window 捕获监听收不到。
+ * 真实环境下由 window 捕获先行拦截，事件不会走到这里（避免重复 cancel）。
+ */
+function handleChartsKeydown(e: KeyboardEvent) {
+  if (e.key !== "Escape") return;
+  if (e.isComposing || e.keyCode === 229) return;
+  if (showDownloadDialog.value) return;
+  if (!showDisclaimer.value) return;
+  e.preventDefault();
+  e.stopPropagation();
+  cancelDisclaimer();
+}
+
 // 预处理进度事件监听（后端逐首 emit preprocess-progress）
 let unlistenPreprocess: (() => void) | null = null;
 onMounted(() => {
+  window.addEventListener("keydown", handleEscCapture, true);
+  document.addEventListener("keydown", handleEscCapture, true);
   listen<{ current: number; total: number; name: string }>(
     "preprocess-progress",
     (e) => {
@@ -175,23 +224,42 @@ onMounted(() => {
     });
 });
 onUnmounted(() => {
+  // 组件销毁后旧请求也不得回写
+  chartsRequestSeq++;
+  window.removeEventListener("keydown", handleEscCapture, true);
+  document.removeEventListener("keydown", handleEscCapture, true);
   unlistenPreprocess?.();
 });
 
-// 弹窗打开时自动拉取
+// 弹窗打开时自动拉取；关闭时作废在途请求并清掉子弹窗状态，避免重开残留
 watch(
   () => props.visible,
   (v) => {
-    if (v && songs.value.length === 0) {
-      void fetchCharts();
+    if (v) {
+      // 无数据，或上次数据不属于当前选中的源（例如切源加载中关闭再重开）→ 重新拉取
+      if (songs.value.length === 0 || loadedSource.value !== currentSource.value) {
+        void fetchCharts();
+      }
+      return;
     }
+    chartsRequestSeq++;
+    isLoading.value = false;
+    showDisclaimer.value = false;
+    showDownloadDialog.value = false;
+    downloadDialogTitle.value = "";
+    downloadDialogArtist.value = "";
   },
 );
 </script>
 
 <template>
   <Transition name="modal">
-    <div v-if="props.visible" class="charts-modal" @click="handleBackdropClick">
+    <div
+      v-if="props.visible"
+      class="charts-modal"
+      @click="handleBackdropClick"
+      @keydown="handleChartsKeydown"
+    >
     <div class="charts-modal__panel">
       <div class="charts-modal__header">
         <h3 class="charts-modal__title">🎵 音乐榜单</h3>
@@ -235,7 +303,7 @@ watch(
         <label class="charts-download-toggle">
           <input
             type="checkbox"
-            :checked="downloadMode"
+            :checked="downloadMode || showDisclaimer"
             @change="handleToggleDownloadMode"
           />
           <span>下载模式</span>

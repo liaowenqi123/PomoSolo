@@ -4,6 +4,11 @@
 //! - REST: GET/DELETE /api/v1/rooms, GET /rooms/:id/leaderboard
 //! - WebSocket: room:create / room:join / room:leave / presence:update / room:pomo_done / ping
 //!
+//! 成员列表：服务器没有 REST 成员接口，只通过 `room:members` 推送（join 快照 + 每 30s 校准）；
+//! `modules/ws.rs` 会把所有推送写入 `event_buffer`，`study_room_get_members` 取最近一次快照返回。
+//! 专注状态：由 `study_room_update_status(status)` 携带计时器状态发 `presence:update`；
+//! 不带 status 时只发 `ping` 心跳，不再顺带把状态重置为 idle。
+//!
 //! 替代原来的 Supabase REST 直连。用户身份取自 AppState.cloud_session + tokens。
 
 use serde::{Deserialize, Serialize};
@@ -123,6 +128,76 @@ pub fn build_ranking(entries: &[Value]) -> Vec<StudyRoomRankingEntry> {
         .collect()
 }
 
+/// 解析 `room:members` 里的成员数组（兼容 camelCase / snake_case，保留可选 status / todayMinutes）
+pub fn parse_members(entries: &[Value]) -> Vec<StudyRoomMember> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let obj = entry.as_object()?;
+            let user_id = obj
+                .get("userId")
+                .or_else(|| obj.get("user_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if user_id.is_empty() {
+                return None;
+            }
+            let username = obj
+                .get("username")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let online = obj.get("online").and_then(|v| v.as_bool());
+            let status = obj
+                .get("status")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let today_minutes = obj
+                .get("todayMinutes")
+                .or_else(|| obj.get("today_minutes"))
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_f64().map(|f| f.max(0.0) as u64))
+                })
+                .map(|m| m.min(u32::MAX as u64) as u32);
+            Some(StudyRoomMember {
+                user_id: user_id.to_string(),
+                username,
+                today_minutes,
+                online,
+                status,
+            })
+        })
+        .collect()
+}
+
+/// 从 WS 事件缓冲中取最近一次 `room:members` 快照。
+///
+/// 服务器协议里 `room:members` 不带 `room_id`（服务端只发给当前房间成员），
+/// 因此这里取时间上最新的一条；切房/退出/删除时调用方会先清空缓冲，避免旧房间快照串台。
+pub fn parse_members_event(events: &[Value]) -> Vec<StudyRoomMember> {
+    for evt in events.iter().rev() {
+        if evt.get("type").and_then(|v| v.as_str()) != Some("room:members") {
+            continue;
+        }
+        if let Some(arr) = evt.get("members").and_then(|v| v.as_array()) {
+            return parse_members(arr);
+        }
+    }
+    Vec::new()
+}
+
+/// 收敛前端上报的专注状态到服务端协议枚举（未知值回退 idle，避免污染房间状态）
+pub fn normalize_presence_status(raw: &str) -> &'static str {
+    match raw.trim() {
+        "focusing" => "focusing",
+        "short_break" => "short_break",
+        "long_break" => "long_break",
+        "idle" => "idle",
+        _ => "idle",
+    }
+}
+
 /// 对 URL 路径段做百分号编码（房间 id 可能来自用户输入/服务器，防止 ../ 或 ?/# 注入路径）。
 fn encode_path_segment(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -144,6 +219,15 @@ fn validate_room_id(room_id: &str) -> Result<(), String> {
         return Err("房间 ID 非法".to_string());
     }
     Ok(())
+}
+
+/// 清空 WS 事件缓冲中的旧房间成员快照（切房/退出/删除时调用），
+/// 避免把上一个房间的 `room:members` 当成本房间成员返回给前端。
+async fn clear_member_snapshot(state: &AppState) {
+    let mut buf = state.ws.event_buffer.lock().await;
+    // 只移除旧房间的成员快照，保留其它待重放事件（音乐/信令等），
+    // 避免切房/退出时把前端尚未消费的事件一并丢掉。
+    buf.retain(|e| e.get("type").and_then(|v| v.as_str()) != Some("room:members"));
 }
 
 // ============ Tauri commands ============
@@ -194,6 +278,9 @@ pub async fn study_room_create(
     let session = require_session(&state)?;
     let token = require_token(&state).await?;
 
+    // 新房间创建后服务器不会立刻广播 room:members；先清掉旧房间快照，避免串台。
+    clear_member_snapshot(&state).await;
+
     let params = serde_json::json!({
         "name": name,
         "max_members": 50,
@@ -213,6 +300,8 @@ pub async fn study_room_create(
     room.creator_name = Some(session.username);
     room.member_count = Some(1);
     room.has_password = Some(!password.is_empty());
+    // 请求期间可能还有旧房间的在途 room:members 广播，返回前再清一次
+    clear_member_snapshot(&state).await;
     Ok(room)
 }
 
@@ -226,6 +315,9 @@ pub async fn study_room_join(
 ) -> Result<(), String> {
     let _session = require_session(&state)?;
     let token = require_token(&state).await?;
+
+    // 清掉旧房间快照；随后 room:join 触发的 room:members 广播会成为最新快照
+    clear_member_snapshot(&state).await;
 
     let params = serde_json::json!({ "room_id": room_id, "password": password });
     let resp = ws::request(&app, &state.ws, &token, "room:join", params).await?;
@@ -248,7 +340,9 @@ pub async fn study_room_leave(
     let token = require_token(&state).await?;
 
     let params = serde_json::json!({ "room_id": room_id });
-    ws::send(&app, &state.ws, &token, "room:leave", params).await
+    ws::send(&app, &state.ws, &token, "room:leave", params).await?;
+    clear_member_snapshot(&state).await;
+    Ok(())
 }
 
 /// 获取自习室详情（REST GET /api/v1/rooms/:id，含 owner_id 供房主判断）
@@ -289,6 +383,7 @@ pub async fn study_room_delete(
     };
 
     if status == 204 || status == 200 {
+        clear_member_snapshot(&state).await;
         Ok(true)
     } else {
         let err = server_api::parse_json(&resp_body)
@@ -379,28 +474,23 @@ pub async fn study_room_get_ranking(
 
 /// 获取自习室在线成员列表
 ///
-/// 服务器无独立 REST 接口，成员列表由 room:join / room:members 事件推送。
-/// 这里发送一次 `presence:update` 触达服务器后返回空数组（成员实时更新走前端 WS 事件）。
+/// 服务器无独立 REST 接口，成员列表由 `room:join` / `room:members` 推送。
+/// 这里返回 `event_buffer` 里最近一次 `room:members` 快照（真实成员），
+/// 前端据此判断"自己是否仍在成员列表"并自动 rejoin；不再返回空数组导致掉线自愈死代码。
+///
+/// 注意：旧实现每次调用都发 `presence:update{status:"idle"}`，会把正在专注的成员
+/// 每 15s 重置为空闲；现在只读快照，状态上报由 `study_room_update_status(status)` 负责。
 #[tauri::command]
 pub async fn study_room_get_members(
-    app: AppHandle,
     state: State<'_, AppState>,
     room_id: String,
 ) -> Result<Vec<StudyRoomMember>, String> {
     let _session = require_session(&state)?;
-    let token = require_token(&state).await?;
+    let _token = require_token(&state).await?;
+    validate_room_id(&room_id)?;
 
-    // 触发一次状态同步，服务器会推送 room:members 事件
-    let _ = ws::send(
-        &app,
-        &state.ws,
-        &token,
-        "presence:update",
-        serde_json::json!({ "status": "idle", "room_id": room_id }),
-    )
-    .await;
-
-    Ok(Vec::new())
+    let events = state.ws.event_buffer.lock().await.clone();
+    Ok(parse_members_event(&events))
 }
 
 /// 上传今日专注统计（番茄钟完成时调用）
@@ -429,20 +519,36 @@ pub async fn study_room_upload_stats(
     Ok(true)
 }
 
-/// 心跳：更新在线状态（WebSocket ping）
+/// 心跳 / 专注状态上报
+///
+/// - `status` 为 `None`：发送 `ping`（保持 WS 活跃，不改服务端记录的专注状态）
+/// - `status` 为 `Some`：发送 `presence:update { room_id, status }`（由计时器状态驱动）
 #[tauri::command]
 pub async fn study_room_update_status(
     app: AppHandle,
     state: State<'_, AppState>,
     room_id: String,
+    status: Option<String>,
 ) -> Result<bool, String> {
     let _session = require_session(&state)?;
     let token = require_token(&state).await?;
+    validate_room_id(&room_id)?;
 
-    let params = serde_json::json!({ "room_id": room_id });
-    ws::send(&app, &state.ws, &token, "ping", params)
-        .await
-        .map_err(|e| format!("心跳失败: {}", e))?;
+    match status {
+        Some(raw) => {
+            let status = normalize_presence_status(&raw);
+            let params = serde_json::json!({ "room_id": room_id, "status": status });
+            ws::send(&app, &state.ws, &token, "presence:update", params)
+                .await
+                .map_err(|e| format!("状态上报失败: {}", e))?;
+        }
+        None => {
+            let params = serde_json::json!({ "room_id": room_id });
+            ws::send(&app, &state.ws, &token, "ping", params)
+                .await
+                .map_err(|e| format!("心跳失败: {}", e))?;
+        }
+    }
     Ok(true)
 }
 
@@ -587,5 +693,79 @@ mod tests {
         assert!(validate_room_id("..").is_err());
         assert!(validate_room_id("550e8400-e29b-41d4-a716-446655440000").is_ok());
         assert!(validate_room_id("room-123").is_ok());
+    }
+
+    #[test]
+    fn test_parse_members_event_returns_latest_snapshot() {
+        let events = vec![
+            serde_json::json!({ "type": "room:member_joined", "user": { "id": "u-1", "username": "alice" } }),
+            serde_json::json!({
+                "type": "room:members",
+                "members": [{ "userId": "u-1", "username": "alice", "online": true }]
+            }),
+            serde_json::json!({
+                "type": "room:members",
+                "members": [
+                    { "userId": "u-1", "username": "alice", "online": true, "status": "focusing", "todayMinutes": 45 },
+                    { "userId": "u-2", "username": "bob", "online": false }
+                ]
+            }),
+        ];
+        let members = parse_members_event(&events);
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].user_id, "u-1");
+        assert_eq!(members[0].username, "alice");
+        assert_eq!(members[0].online, Some(true));
+        assert_eq!(members[0].status.as_deref(), Some("focusing"));
+        assert_eq!(members[0].today_minutes, Some(45));
+        assert_eq!(members[1].user_id, "u-2");
+        assert_eq!(members[1].online, Some(false));
+        assert!(members[1].status.is_none());
+        assert!(members[1].today_minutes.is_none());
+    }
+
+    #[test]
+    fn test_parse_members_event_supports_snake_case_and_skips_invalid() {
+        let events = vec![
+            serde_json::json!({ "type": "room:members", "members": "not-an-array" }),
+            serde_json::json!({
+                "type": "room:members",
+                "members": [
+                    { "user_id": "u-1", "username": "alice", "today_minutes": 30, "status": "short_break" },
+                    { "userId": "", "username": "ghost" },
+                    "invalid"
+                ]
+            }),
+        ];
+        let members = parse_members_event(&events);
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].user_id, "u-1");
+        assert_eq!(members[0].username, "alice");
+        assert_eq!(members[0].today_minutes, Some(30));
+        assert_eq!(members[0].status.as_deref(), Some("short_break"));
+        // 缺省 online 时保持 None（前端按"非 false 即在线"渲染）
+        assert!(members[0].online.is_none());
+    }
+
+    #[test]
+    fn test_parse_members_event_empty_or_missing_snapshot() {
+        assert!(parse_members_event(&[]).is_empty());
+        let events = vec![
+            serde_json::json!({ "type": "pong", "server_time": 1 }),
+            serde_json::json!({ "type": "room:member_left", "user_id": "u-1" }),
+        ];
+        assert!(parse_members_event(&events).is_empty());
+    }
+
+    #[test]
+    fn test_normalize_presence_status() {
+        assert_eq!(normalize_presence_status("focusing"), "focusing");
+        assert_eq!(normalize_presence_status("short_break"), "short_break");
+        assert_eq!(normalize_presence_status("long_break"), "long_break");
+        assert_eq!(normalize_presence_status("idle"), "idle");
+        // 未知/空白值回退 idle，不把任意字符串透传给房间其他成员
+        assert_eq!(normalize_presence_status(""), "idle");
+        assert_eq!(normalize_presence_status("hacked"), "idle");
+        assert_eq!(normalize_presence_status("  focusing "), "focusing");
     }
 }

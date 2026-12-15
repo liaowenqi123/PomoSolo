@@ -77,6 +77,8 @@ function handleBackdropClick(e: MouseEvent) {
 
 function handleKeydown(e: KeyboardEvent) {
   if (e.key === "Enter" && !e.shiftKey) {
+    // 中文输入法选词/上屏时的 Enter（isComposing 或 keyCode 229）不应触发生成
+    if (e.isComposing || e.keyCode === 229) return;
     e.preventDefault();
     void handleGenerate();
   }

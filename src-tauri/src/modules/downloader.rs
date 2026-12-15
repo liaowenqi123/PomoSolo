@@ -334,25 +334,57 @@ pub fn normalize_audio_to_mp3(input: &Path, output: &Path) -> Result<(), String>
     Ok(())
 }
 
-/// 检查 music 目录是否已存在同名歌曲（.mp3 或 .m4a，文件名包含歌名即视为已存在）
+/// 判断已有歌曲文件名（不含扩展名）是否命中目标歌曲名（均大小写不敏感）。
+///
+/// 匹配规则：
+/// - 完全相等：`周杰伦 - 稻草人` ↔ `周杰伦 - 稻草人`
+/// - 已有文件带歌手前缀：`stem` 以 `" - target"` 结尾（`周杰伦 - 稻草人` 命中 `稻草人`）
+/// - 已有文件带歌手后缀：`stem` 以 `"target - "` 开头（`稻草人 - 周杰伦` 命中 `稻草人`）
+///
+/// 不做任意子串匹配：有「告白气球.mp3」时下载「告白」不应被判定为已存在。
+fn song_stem_matches(stem: &str, target: &str) -> bool {
+    let stem = stem.trim().to_lowercase();
+    let target = target.trim().to_lowercase();
+    if target.is_empty() {
+        return false;
+    }
+    if stem == target {
+        return true;
+    }
+    if stem.ends_with(&format!(" - {}", target)) {
+        return true;
+    }
+    stem.starts_with(&format!("{} - ", target))
+}
+
+/// 检查 music 目录是否已存在同名歌曲（.mp3 或 .m4a 白名单，扩展名大小写不敏感）。
+///
+/// 只按 [`song_stem_matches`] 精确匹配 stem（或兼容「歌手 - 歌名」/「歌名 - 歌手」），
+/// 不再用 `stem.contains(target)` 做任意子串匹配，避免「告白气球」误判为「告白」已存在。
 fn find_existing_song(music_dir: &Path, song_name: &str) -> bool {
     let entries = match fs::read_dir(music_dir) {
         Ok(e) => e,
         Err(_) => return false,
     };
-    let target = song_name.to_lowercase();
+    let target = song_name.trim().to_lowercase();
+    if target.is_empty() {
+        return false;
+    }
     for entry in entries.flatten() {
         let path = entry.path();
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
         if ext != "mp3" && ext != "m4a" {
             continue;
         }
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        if stem.contains(&target) {
+            .unwrap_or("");
+        if song_stem_matches(stem, &target) {
             return true;
         }
     }
@@ -1039,13 +1071,78 @@ mod tests {
     // ===== find_existing_song =====
 
     #[test]
+    fn test_song_stem_matches_rules() {
+        // 精确匹配
+        assert!(song_stem_matches("周杰伦 - 稻草人", "周杰伦 - 稻草人"));
+        // 歌手前缀 / 后缀兼容
+        assert!(song_stem_matches("周杰伦 - 稻草人", "稻草人"));
+        assert!(song_stem_matches("稻草人 - 周杰伦", "稻草人"));
+        // 大小写不敏感
+        assert!(song_stem_matches("Jay - SongName", "songname"));
+        assert!(song_stem_matches("SongName", "SONGNAME"));
+        // 任意子串不匹配（核心误判边界）
+        assert!(!song_stem_matches("告白气球", "告白"));
+        assert!(!song_stem_matches("我的告白", "告白"));
+        assert!(!song_stem_matches("告白气球 - 周杰伦", "告白"));
+        assert!(!song_stem_matches("周杰伦 - 告白气球", "告白"));
+        // 空目标不匹配任何文件
+        assert!(!song_stem_matches("", ""));
+        assert!(!song_stem_matches("告白", ""));
+    }
+
+    #[test]
     fn test_find_existing_song_returns_true_when_mp3_matches() {
         let dir = tempfile::TempDir::new().expect("创建临时目录失败");
         std::fs::write(dir.path().join("周杰伦 - 稻草人.mp3"), b"fake mp3")
             .expect("写入失败");
         assert!(find_existing_song(dir.path(), "周杰伦 - 稻草人"));
-        // 子串匹配也算
+        // 兼容「歌手 - 歌名」文件名：查「稻草人」也算已存在
         assert!(find_existing_song(dir.path(), "稻草人"));
+    }
+
+    #[test]
+    fn test_find_existing_song_does_not_match_longer_substring() {
+        let dir = tempfile::TempDir::new().expect("创建临时目录失败");
+        std::fs::write(dir.path().join("告白气球.mp3"), b"fake mp3").expect("写入失败");
+        // 修复前 stem.contains("告白") 会把「告白气球」误判为「告白」已存在
+        assert!(!find_existing_song(dir.path(), "告白"));
+        assert!(find_existing_song(dir.path(), "告白气球"));
+    }
+
+    #[test]
+    fn test_find_existing_song_does_not_match_middle_substring() {
+        let dir = tempfile::TempDir::new().expect("创建临时目录失败");
+        std::fs::write(dir.path().join("我的告白.mp3"), b"fake mp3").expect("写入失败");
+        std::fs::write(dir.path().join("周杰伦 - 告白气球.mp3"), b"fake mp3")
+            .expect("写入失败");
+        assert!(!find_existing_song(dir.path(), "告白"));
+    }
+
+    #[test]
+    fn test_find_existing_song_matches_title_prefix_with_artist() {
+        let dir = tempfile::TempDir::new().expect("创建临时目录失败");
+        // 新版下载文件名是「歌名 - 歌手」
+        std::fs::write(dir.path().join("稻草人 - 周杰伦.mp3"), b"fake mp3")
+            .expect("写入失败");
+        assert!(find_existing_song(dir.path(), "稻草人"));
+        assert!(find_existing_song(dir.path(), "稻草人 - 周杰伦"));
+        // 不能因为开头是「稻草人」就把别的歌也算上
+        assert!(!find_existing_song(dir.path(), "稻草人演唱会"));
+    }
+
+    #[test]
+    fn test_find_existing_song_exact_match_and_artist_order() {
+        let dir = tempfile::TempDir::new().expect("创建临时目录失败");
+        std::fs::write(dir.path().join("周杰伦 - 告白.mp3"), b"fake mp3")
+            .expect("写入失败");
+        assert!(find_existing_song(dir.path(), "告白"));
+        assert!(find_existing_song(dir.path(), "周杰伦 - 告白"));
+        // 歌手/歌名顺序相反时不算精确匹配（避免把不同命名当成同一首）
+        let reversed = tempfile::TempDir::new().expect("创建临时目录失败");
+        std::fs::write(reversed.path().join("告白 - 周杰伦.mp3"), b"fake mp3")
+            .expect("写入失败");
+        assert!(find_existing_song(reversed.path(), "告白"));
+        assert!(!find_existing_song(reversed.path(), "周杰伦 - 告白"));
     }
 
     #[test]
@@ -1068,6 +1165,7 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("创建临时目录失败");
         // txt / flac 等不应被识别为已存在歌曲（flac 不在白名单）
         std::fs::write(dir.path().join("稻草人.txt"), b"text").expect("写入失败");
+        std::fs::write(dir.path().join("稻草人.flac"), b"flac").expect("写入失败");
         assert!(!find_existing_song(dir.path(), "稻草人"));
     }
 
@@ -1078,6 +1176,31 @@ mod tests {
         // 大小写不敏感
         assert!(find_existing_song(dir.path(), "songname"));
         assert!(find_existing_song(dir.path(), "SONGNAME"));
+    }
+
+    #[test]
+    fn test_find_existing_song_uppercase_extension() {
+        let dir = tempfile::TempDir::new().expect("创建临时目录失败");
+        std::fs::write(dir.path().join("SongName.MP3"), b"fake mp3").expect("写入失败");
+        // 扩展名白名单大小写不敏感（Windows 文件名不区分大小写）
+        assert!(find_existing_song(dir.path(), "songname"));
+    }
+
+    #[test]
+    fn test_find_existing_song_empty_target_returns_false() {
+        let dir = tempfile::TempDir::new().expect("创建临时目录失败");
+        std::fs::write(dir.path().join("周杰伦 - 稻草人.mp3"), b"fake mp3")
+            .expect("写入失败");
+        std::fs::write(dir.path().join(" - .mp3"), b"fake mp3").expect("写入失败");
+        assert!(!find_existing_song(dir.path(), ""));
+        assert!(!find_existing_song(dir.path(), "   "));
+    }
+
+    #[test]
+    fn test_find_existing_song_trims_target_whitespace() {
+        let dir = tempfile::TempDir::new().expect("创建临时目录失败");
+        std::fs::write(dir.path().join("稻草人.mp3"), b"fake mp3").expect("写入失败");
+        assert!(find_existing_song(dir.path(), "  稻草人  "));
     }
 
     #[test]

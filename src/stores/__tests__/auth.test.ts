@@ -1,4 +1,4 @@
-﻿import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import { setActivePinia, createPinia } from "pinia";
 
 // Mock @/api/auth 模块，避免依赖 Tauri 运行时
@@ -469,6 +469,186 @@ describe("useAuthStore", () => {
 
     store.clearError();
 
+    expect(store.lastError).toBeNull();
+  });
+
+  // ===== 记住密码 / 自动登录（单独勾选自动登录也应保存凭据） =====
+
+  it("login 仅勾选自动登录（未勾选记住密码）时也应保存凭据", async () => {
+    authApiMock.cloudLogin.mockResolvedValue({
+      success: true,
+      user: { id: "1", username: "alice", admin: false },
+    });
+
+    const store = useAuthStore();
+    const ok = await store.login("alice", "secret", false, true);
+
+    expect(ok).toBe(true);
+    expect(authApiMock.saveCredentials).toHaveBeenCalledWith(
+      "alice",
+      "secret",
+      true,
+    );
+    expect(store.savedCredentials).toEqual({
+      username: "alice",
+      password: "secret",
+      autoLogin: true,
+    });
+  });
+
+  it("login 成功且勾选记住密码时应缓存凭据供回填", async () => {
+    authApiMock.cloudLogin.mockResolvedValue({
+      success: true,
+      user: { id: "1", username: "alice", admin: false },
+    });
+
+    const store = useAuthStore();
+    await store.login("alice", "secret", true, false);
+
+    expect(authApiMock.saveCredentials).toHaveBeenCalledWith(
+      "alice",
+      "secret",
+      false,
+    );
+    expect(store.savedCredentials).toEqual({
+      username: "alice",
+      password: "secret",
+      autoLogin: false,
+    });
+  });
+
+  it("login 成功但未勾选记住密码时应清掉旧凭据并清空缓存", async () => {
+    authApiMock.cloudLogin.mockResolvedValue({
+      success: true,
+      user: { id: "1", username: "alice", admin: false },
+    });
+
+    const store = useAuthStore();
+    store.savedCredentials = {
+      username: "old",
+      password: "old-secret",
+      autoLogin: true,
+    };
+
+    await store.login("alice", "secret", false, false);
+
+    expect(authApiMock.saveCredentials).not.toHaveBeenCalled();
+    expect(authApiMock.clearCredentials).toHaveBeenCalled();
+    expect(store.savedCredentials).toBeNull();
+  });
+
+  it("loadSavedCredentials 应读取并缓存记住的凭据（含回填密码）", async () => {
+    authApiMock.loadCredentials.mockResolvedValue({
+      username: "alice",
+      password: "secret",
+      autoLogin: true,
+    });
+
+    const store = useAuthStore();
+    const cred = await store.loadSavedCredentials();
+
+    expect(cred?.password).toBe("secret");
+    expect(store.savedCredentials).toEqual({
+      username: "alice",
+      password: "secret",
+      autoLogin: true,
+    });
+  });
+
+  it("loadSavedCredentials 失败时应返回 null 且不抛错", async () => {
+    authApiMock.loadCredentials.mockRejectedValue(new Error("decrypt failed"));
+
+    const store = useAuthStore();
+    await expect(store.loadSavedCredentials()).resolves.toBeNull();
+    expect(store.savedCredentials).toBeNull();
+  });
+
+  it("init 在 cloud 模式下应读取记住的凭据供回填", async () => {
+    authApiMock.cloudGetSession.mockResolvedValue(null);
+    authApiMock.loadCredentials.mockResolvedValue({
+      username: "alice",
+      password: "secret",
+      autoLogin: false,
+    });
+
+    const store = useAuthStore();
+    await store.init();
+
+    expect(authApiMock.loadCredentials).toHaveBeenCalled();
+    expect(store.savedCredentials?.username).toBe("alice");
+  });
+
+  // ===== 自动登录临时失败：保留凭据并暴露可重试错误 =====
+
+  it("restoreSession 遇网络/5xx 暂时失败时应保留凭据并暴露可重试错误", async () => {
+    authApiMock.cloudGetSession.mockRejectedValue(
+      new Error(
+        "自动登录暂时失败：网络请求失败，请检查网络后重试（timeout）（已保留本地凭据，请稍后重试）",
+      ),
+    );
+
+    const store = useAuthStore();
+    await store.restoreSession();
+
+    expect(store.session).toBeNull();
+    expect(store.lastError).toContain("已保留本地凭据");
+    expect(store.lastError).toContain("请稍后重试");
+    // 临时故障绝不能清本地凭据
+    expect(authApiMock.clearCredentials).not.toHaveBeenCalled();
+  });
+
+  it("init 遇到自动登录临时失败时不应抛错且保留可重试错误", async () => {
+    authApiMock.cloudGetSession.mockRejectedValue(
+      new Error("自动登录暂时失败：服务器暂时不可用 (HTTP 503)（已保留本地凭据，请稍后重试）"),
+    );
+
+    const store = useAuthStore();
+    await expect(store.init()).resolves.not.toThrow();
+
+    expect(store.lastError).toContain("已保留本地凭据");
+    expect(authApiMock.clearCredentials).not.toHaveBeenCalled();
+    expect(store.loading).toBe(false);
+  });
+
+  // ===== 登出 / 切模式清理 =====
+
+  it("logout 应清空记住的凭据缓存与旧错误，并兜底清空 ChartsState 内存 Key", async () => {
+    authApiMock.cloudLogout.mockRejectedValue(new Error("network"));
+    authApiMock.clearCredentials.mockRejectedValue(new Error("fs error"));
+
+    const store = useAuthStore();
+    store.session = { id: "1", username: "admin", admin: true };
+    store.savedCredentials = {
+      username: "admin",
+      password: "secret",
+      autoLogin: true,
+    };
+    store.lastError = "旧错误";
+
+    await store.logout();
+
+    expect(store.session).toBeNull();
+    expect(store.savedCredentials).toBeNull();
+    expect(store.lastError).toBeNull();
+    // 即使 cloudLogout 抛错，也必须尝试清掉本地记住的密码
+    expect(authApiMock.clearCredentials).toHaveBeenCalled();
+    // 兜底：即使 cloudLogout 抛错，也调用 chartsSetApiKey("") 清空内存 Key
+    expect(chartsApiMock.setApiKey).toHaveBeenCalledWith("");
+  });
+
+  it("switchMode 应清除记住的凭据缓存与旧错误", async () => {
+    const store = useAuthStore();
+    store.mode = "cloud";
+    store.savedCredentials = {
+      username: "alice",
+      password: "secret",
+      autoLogin: true,
+    };
+    store.lastError = "旧错误";
+
+    await store.switchMode("local");
+
+    expect(store.savedCredentials).toBeNull();
     expect(store.lastError).toBeNull();
   });
 });

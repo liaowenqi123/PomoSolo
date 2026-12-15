@@ -9,7 +9,7 @@
  *
  * 样式参照 Modal.vue，使用全局 .app-modal-overlay 类。
  */
-import { ref, watch, nextTick } from "vue";
+import { ref, watch, nextTick, onBeforeUnmount } from "vue";
 import { useDownloadQueue, type DownloadTask } from "@/stores/downloadQueue";
 
 const props = defineProps<{
@@ -33,7 +33,47 @@ const titleInput = ref<HTMLInputElement | null>(null);
 
 let justEnqueuedTimer: ReturnType<typeof setTimeout> | null = null;
 
-// 弹窗打开时重置状态并预填
+/** Esc 只关闭下载弹窗：在 window 捕获阶段拦截，避免冒泡到 App.vue 把底层榜单一起关掉 */
+function handleEscCapture(e: KeyboardEvent) {
+  if (e.key !== "Escape") return;
+  if (e.isComposing || e.keyCode === 229) {
+    // 输入法组合取消：不关闭弹窗，但仍要拦住，避免冒泡到 App 把底层榜单一起关掉
+    e.stopImmediatePropagation();
+    return;
+  }
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  emit("close");
+}
+
+function attachEscCapture() {
+  if (typeof window === "undefined") return;
+  window.addEventListener("keydown", handleEscCapture, true);
+  document.addEventListener("keydown", handleEscCapture, true);
+}
+
+function detachEscCapture() {
+  if (typeof window === "undefined") return;
+  window.removeEventListener("keydown", handleEscCapture, true);
+  document.removeEventListener("keydown", handleEscCapture, true);
+}
+
+/**
+ * 组件本地键盘兜底：元素未挂到 document 时事件不会冒泡到 window，window 捕获监听收不到；
+ * 真实环境下由 window 捕获先行拦截，事件不会走到这里（避免重复 close）。
+ */
+function handleKeydown(e: KeyboardEvent) {
+  if (e.key !== "Escape") return;
+  if (e.isComposing || e.keyCode === 229) {
+    e.stopPropagation();
+    return;
+  }
+  e.preventDefault();
+  e.stopPropagation();
+  emit("close");
+}
+
+// 弹窗打开时重置状态并预填；关闭时解除 Esc 拦截
 watch(
   () => props.visible,
   async (v) => {
@@ -41,11 +81,25 @@ watch(
       title.value = props.initialTitle ?? "";
       artist.value = props.initialArtist ?? "";
       justEnqueued.value = false;
+      attachEscCapture();
       await nextTick();
       titleInput.value?.focus();
+    } else {
+      detachEscCapture();
+      if (justEnqueuedTimer) {
+        clearTimeout(justEnqueuedTimer);
+        justEnqueuedTimer = null;
+      }
+      justEnqueued.value = false;
     }
   },
+  { immediate: true },
 );
+
+onBeforeUnmount(() => {
+  detachEscCapture();
+  if (justEnqueuedTimer) clearTimeout(justEnqueuedTimer);
+});
 
 function statusText(task: DownloadTask): string {
   switch (task.status) {
@@ -99,10 +153,15 @@ function handleAdd() {
   }
 }
 
-function handleKeydown(e: KeyboardEvent) {
-  if (e.key === "Escape") {
-    emit("close");
-  }
+/**
+ * 输入框回车提交。
+ * 中文输入法选词/上屏时的 Enter（isComposing 或 keyCode 229）不得提交下载，
+ * 否则会把未输完的歌名（如拼音）直接入队；入队成功后清空歌曲名，重复回车不会重复提交。
+ */
+function handleEnter(e: KeyboardEvent) {
+  if (e.isComposing || e.keyCode === 229) return;
+  e.preventDefault();
+  handleAdd();
 }
 
 function handleBackdropClick(e: MouseEvent) {
@@ -142,7 +201,7 @@ function handleBackdropClick(e: MouseEvent) {
               type="text"
               class="download-dialog__input"
               placeholder="请输入歌曲名称"
-              @keydown.enter="handleAdd"
+              @keydown.enter="handleEnter"
             />
           </label>
 
@@ -153,7 +212,7 @@ function handleBackdropClick(e: MouseEvent) {
               type="text"
               class="download-dialog__input"
               placeholder="请输入歌手名"
-              @keydown.enter="handleAdd"
+              @keydown.enter="handleEnter"
             />
           </label>
         </div>

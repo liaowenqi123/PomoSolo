@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { mount } from "@vue/test-utils";
+import { mount, flushPromises } from "@vue/test-utils";
 import { ref, computed, reactive, nextTick } from "vue";
 import { setActivePinia, createPinia } from "pinia";
+import type { Credentials } from "@/api/auth";
 
 // Mock @tauri-apps/api/core（AuthPanel 通过 store 间接依赖）
 const invokeMock = vi.fn();
@@ -22,6 +23,7 @@ function createMockStore() {
   const loading = ref(false);
   const connectionOk = ref<boolean | null>(null);
   const lastError = ref<string | null>(null);
+  const savedCredentials = ref<Credentials | null>(null);
 
   return reactive({
     mode,
@@ -30,6 +32,7 @@ function createMockStore() {
     loading,
     connectionOk,
     lastError,
+    savedCredentials,
     isLoggedIn: computed(() => session.value !== null),
     isLocalMode: computed(() => mode.value === "local"),
     isCloudMode: computed(() => mode.value === "cloud"),
@@ -42,6 +45,8 @@ function createMockStore() {
     saveLocalApiKey: vi.fn(),
     switchMode: vi.fn(),
     loadMode: vi.fn(),
+    testConnection: vi.fn(),
+    loadSavedCredentials: vi.fn(),
     clearError: vi.fn(),
   });
 }
@@ -580,5 +585,319 @@ describe("AuthPanel.vue", () => {
     const btn = wrapper.find(".btn-primary");
     expect(btn.attributes("disabled")).toBeDefined();
     expect(btn.text()).toContain("注册中...");
+  });
+
+  // ===== 敏感表单残留 / 登出清理 =====
+
+  it("退出登录后应清空密码、用户名并回到登录 Tab", async () => {
+    mockStore.mode = "cloud";
+    mockStore.login.mockImplementation(async () => {
+      mockStore.session = { id: 1, username: "alice", admin: false };
+      return true;
+    });
+    mockStore.logout.mockImplementation(async () => {
+      mockStore.session = null;
+    });
+    const wrapper = mountComponent();
+
+    const inputs = wrapper.findAll(".login-form .form-input");
+    await inputs[0].setValue("alice");
+    await inputs[1].setValue("secret123");
+    await wrapper.find(".btn-primary").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".logged-in-panel").exists()).toBe(true);
+
+    await wrapper.find(".logged-in-panel .btn-secondary").trigger("click");
+    await flushPromises();
+
+    // 退出后应显示登录表单，密码/用户名均已清空
+    const loginInputs = wrapper.findAll(".login-form .form-input");
+    expect(loginInputs).toHaveLength(2);
+    expect((loginInputs[0].element as HTMLInputElement).value).toBe("");
+    expect((loginInputs[1].element as HTMLInputElement).value).toBe("");
+    expect(mockStore.clearError).toHaveBeenCalled();
+  });
+
+  it("关闭面板应清空密码、敏感输入与错误提示，重新打开不残留旧密码", async () => {
+    mockStore.mode = "cloud";
+    const wrapper = mountComponent();
+
+    const inputs = wrapper.findAll(".login-form .form-input");
+    await inputs[0].setValue("alice");
+    await inputs[1].setValue("secret123");
+
+    await wrapper.find(".modal-close-btn").trigger("click");
+    await flushPromises();
+
+    // 密码已清空（用户名可保留以便再次登录）
+    const afterClose = wrapper.findAll(".login-form .form-input");
+    expect((afterClose[1].element as HTMLInputElement).value).toBe("");
+    expect((afterClose[0].element as HTMLInputElement).value).toBe("alice");
+
+    await wrapper.setProps({ visible: false });
+    await wrapper.setProps({ visible: true });
+    await flushPromises();
+    const reopened = wrapper.findAll(".login-form .form-input");
+    expect((reopened[1].element as HTMLInputElement).value).toBe("");
+  });
+
+  it("关闭面板应清除错误提示（切 Tab 后也不残留）", async () => {
+    mockStore.mode = "cloud";
+    const wrapper = mountComponent();
+
+    await wrapper.findAll(".login-tab")[1].trigger("click");
+    const inputs = wrapper.findAll(".login-form .form-input");
+    await inputs[0].setValue("bob");
+    await inputs[1].setValue("password123");
+    await inputs[2].setValue("different456");
+    await wrapper.find(".btn-primary").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".auth-message.error").exists()).toBe(true);
+
+    await wrapper.find(".modal-close-btn").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".auth-message.error").exists()).toBe(false);
+  });
+
+  it("切换 Tab 应清空错误与成功提示", async () => {
+    mockStore.mode = "cloud";
+    mockStore.register.mockResolvedValue(true);
+    mockStore.login.mockResolvedValue(false);
+    const wrapper = mountComponent();
+
+    // 注册成功但自动登录失败 → 显示成功提示
+    await wrapper.findAll(".login-tab")[1].trigger("click");
+    const inputs = wrapper.findAll(".login-form .form-input");
+    await inputs[0].setValue("bob");
+    await inputs[1].setValue("password123");
+    await inputs[2].setValue("password123");
+    await wrapper.find(".btn-primary").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".auth-message.success").exists()).toBe(true);
+
+    // 切回注册 Tab（同一 Tab 点击也应清空提示）
+    await wrapper.findAll(".login-tab")[1].trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".auth-message.success").exists()).toBe(false);
+    expect(mockStore.clearError).toHaveBeenCalled();
+  });
+
+  it("注册校验失败后切换 Tab 应清除错误提示", async () => {
+    mockStore.mode = "cloud";
+    const wrapper = mountComponent();
+
+    await wrapper.findAll(".login-tab")[1].trigger("click");
+    const inputs = wrapper.findAll(".login-form .form-input");
+    await inputs[0].setValue("bob");
+    await inputs[1].setValue("password123");
+    await inputs[2].setValue("different456");
+    await wrapper.find(".btn-primary").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".auth-message.error").text()).toContain("不一致");
+
+    await wrapper.findAll(".login-tab")[0].trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".auth-message.error").exists()).toBe(false);
+  });
+
+  // ===== 记住密码回填 / 自动登录联动 =====
+
+  it("打开面板时应回填记住的账号、密码与勾选状态", async () => {
+    mockStore.mode = "cloud";
+    mockStore.loadSavedCredentials.mockResolvedValue({
+      username: "alice",
+      password: "secret123",
+      autoLogin: true,
+    });
+    const wrapper = mountComponent();
+    await flushPromises();
+
+    const inputs = wrapper.findAll(".login-form .form-input");
+    expect((inputs[0].element as HTMLInputElement).value).toBe("alice");
+    expect((inputs[1].element as HTMLInputElement).value).toBe("secret123");
+    const checkboxes = wrapper.findAll('.checkbox-row input[type="checkbox"]');
+    expect((checkboxes[0].element as HTMLInputElement).checked).toBe(true);
+    expect((checkboxes[1].element as HTMLInputElement).checked).toBe(true);
+  });
+
+  it("已缓存的记住密码凭据应直接回填，且 autoLogin=false 时不勾自动登录", async () => {
+    mockStore.mode = "cloud";
+    mockStore.savedCredentials = {
+      username: "alice",
+      password: "secret123",
+      autoLogin: false,
+    };
+    const wrapper = mountComponent();
+    await flushPromises();
+
+    const inputs = wrapper.findAll(".login-form .form-input");
+    expect((inputs[0].element as HTMLInputElement).value).toBe("alice");
+    expect((inputs[1].element as HTMLInputElement).value).toBe("secret123");
+    const checkboxes = wrapper.findAll('.checkbox-row input[type="checkbox"]');
+    expect((checkboxes[0].element as HTMLInputElement).checked).toBe(true);
+    expect((checkboxes[1].element as HTMLInputElement).checked).toBe(false);
+    expect(mockStore.loadSavedCredentials).not.toHaveBeenCalled();
+  });
+
+  it("勾选自动登录应联动勾选记住密码；取消记住密码应取消自动登录", async () => {
+    mockStore.mode = "cloud";
+    const wrapper = mountComponent();
+    const checkbox = (index: number) =>
+      wrapper.findAll('.checkbox-row input[type="checkbox"]')[index]
+        .element as HTMLInputElement;
+
+    // checkboxes[0] = 记住密码，checkboxes[1] = 自动登录
+    await wrapper
+      .findAll('.checkbox-row input[type="checkbox"]')[1]
+      .setValue(true);
+    await nextTick();
+    expect(checkbox(0).checked).toBe(true);
+    expect(checkbox(1).checked).toBe(true);
+
+    await wrapper
+      .findAll('.checkbox-row input[type="checkbox"]')[0]
+      .setValue(false);
+    await nextTick();
+    expect(checkbox(0).checked).toBe(false);
+    expect(checkbox(1).checked).toBe(false);
+  });
+
+  // ===== 中文输入法 / loading 守卫 =====
+
+  function dispatchEnter(el: Element, init: { isComposing?: boolean; keyCode?: number } = {}) {
+    const ev = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+      isComposing: init.isComposing ?? false,
+    });
+    if (init.keyCode !== undefined) {
+      Object.defineProperty(ev, "keyCode", { value: init.keyCode });
+    }
+    el.dispatchEvent(ev);
+  }
+
+  it("中文输入法组词回车（isComposing）不应触发登录", async () => {
+    mockStore.mode = "cloud";
+    mockStore.login.mockResolvedValue(true);
+    const wrapper = mountComponent();
+    const inputs = wrapper.findAll(".login-form .form-input");
+    await inputs[0].setValue("alice");
+    await inputs[1].setValue("secret123");
+
+    dispatchEnter(inputs[1].element, { isComposing: true });
+    await flushPromises();
+    expect(mockStore.login).not.toHaveBeenCalled();
+
+    dispatchEnter(inputs[1].element, { keyCode: 229 });
+    await flushPromises();
+    expect(mockStore.login).not.toHaveBeenCalled();
+
+    // 正常回车仍应登录
+    dispatchEnter(inputs[1].element);
+    await flushPromises();
+    expect(mockStore.login).toHaveBeenCalledTimes(1);
+  });
+
+  it("中文输入法组词回车（isComposing）不应触发注册与本地保存", async () => {
+    mockStore.mode = "cloud";
+    mockStore.register.mockResolvedValue(true);
+    const wrapper = mountComponent();
+
+    await wrapper.findAll(".login-tab")[1].trigger("click");
+    const inputs = wrapper.findAll(".login-form .form-input");
+    await inputs[0].setValue("bob");
+    await inputs[1].setValue("password123");
+    await inputs[2].setValue("password123");
+    dispatchEnter(inputs[2].element, { isComposing: true });
+    await flushPromises();
+    expect(mockStore.register).not.toHaveBeenCalled();
+
+    // 本地模式：输入法回车不应保存
+    mockStore.mode = "local";
+    await nextTick();
+    const localInput = wrapper.find(".auth-local-panel .form-input");
+    await localInput.setValue("sk-my-key");
+    dispatchEnter(localInput.element, { keyCode: 229 });
+    await flushPromises();
+    expect(mockStore.saveLocalApiKey).not.toHaveBeenCalled();
+  });
+
+  it("Enter 提交应有 loading 守卫，防止重复提交", async () => {
+    mockStore.mode = "cloud";
+    let resolveLogin: (v: boolean) => void = () => {};
+    mockStore.login.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveLogin = resolve;
+        }),
+    );
+    const wrapper = mountComponent();
+    const inputs = wrapper.findAll(".login-form .form-input");
+    await inputs[0].setValue("alice");
+    await inputs[1].setValue("secret123");
+
+    // 第一次回车后走 loading 守卫，第二次回车不应再次提交
+    await inputs[1].trigger("keydown", { key: "Enter" });
+    await inputs[1].trigger("keydown", { key: "Enter" });
+    expect(mockStore.login).toHaveBeenCalledTimes(1);
+
+    resolveLogin(false);
+    await flushPromises();
+
+    // loading=true 时同样不应提交
+    mockStore.loading = true;
+    await inputs[1].trigger("keydown", { key: "Enter" });
+    await flushPromises();
+    expect(mockStore.login).toHaveBeenCalledTimes(1);
+  });
+
+  it("loading=true 时点击登录按钮不应重复调用 auth.login", async () => {
+    mockStore.mode = "cloud";
+    mockStore.loading = true;
+    const wrapper = mountComponent();
+    const inputs = wrapper.findAll(".login-form .form-input");
+    await inputs[0].setValue("alice");
+    await inputs[1].setValue("secret123");
+
+    await wrapper.find(".btn-primary").trigger("click");
+    await flushPromises();
+    expect(mockStore.login).not.toHaveBeenCalled();
+  });
+
+  // ===== 模式切换复选框 =====
+
+  it("取消切换模式时复选框应显式复位为未勾选", async () => {
+    mockStore.mode = "cloud";
+    const wrapper = mountComponent();
+
+    // 点击本地标签弹出确认（此时复选框不应提前变成已勾选）
+    await wrapper.findAll(".mode-label")[1].trigger("click");
+    const cb = wrapper.find(".mode-toggle-switch input");
+    expect((cb.element as HTMLInputElement).checked).toBe(false);
+
+    // 模拟 DOM 残留勾选后取消，应复位
+    (cb.element as HTMLInputElement).checked = true;
+    const cancelBtn = wrapper.findAll("button").find((b) => b.text() === "取消");
+    await cancelBtn!.trigger("click");
+    await flushPromises();
+    expect((cb.element as HTMLInputElement).checked).toBe(false);
+    expect(mockStore.switchMode).not.toHaveBeenCalled();
+  });
+
+  it("点击拨杆后取消，复选框同样复位", async () => {
+    mockStore.mode = "cloud";
+    const wrapper = mountComponent();
+    const cb = wrapper.find(".mode-toggle-switch input");
+
+    await cb.setValue(true);
+    await flushPromises();
+    expect(wrapper.text()).toContain("确定要切换吗？");
+    expect((cb.element as HTMLInputElement).checked).toBe(false);
+
+    const cancelBtn = wrapper.findAll("button").find((b) => b.text() === "取消");
+    await cancelBtn!.trigger("click");
+    await flushPromises();
+    expect((cb.element as HTMLInputElement).checked).toBe(false);
   });
 });

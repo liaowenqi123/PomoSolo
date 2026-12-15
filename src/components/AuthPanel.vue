@@ -11,9 +11,10 @@
  *
  * 通过 v-model:visible 控制显示。
  */
-import { ref, watch } from "vue";
+import { nextTick, onMounted, ref, watch } from "vue";
 import Modal from "./Modal.vue";
 import { useAuthStore } from "@/stores/auth";
+import type { Credentials } from "@/api/auth";
 
 interface Props {
   /** 是否显示 */
@@ -66,46 +67,56 @@ const pendingMode = ref<"cloud" | "local" | null>(null);
 // 内部确认弹窗
 const confirmVisible = ref(false);
 
-// 同步 store 中的 localApiKey 到输入框
+// 提交中守卫（防 Enter / 双击重复提交；store 的 loading 同步置位，这里再兜一层）
+const submitting = ref(false);
+// 退出登录进行中
+const loggingOut = ref(false);
+// 模式切换滑块 DOM 引用：取消确认时显式复位勾选状态
+const modeSwitchEl = ref<HTMLInputElement | null>(null);
+
+// 「自动登录」必须依赖本地保存的密码：勾选自动登录时联动勾选记住密码
 watch(
-  () => auth.localApiKey,
-  (k) => {
-    if (k) localApiKeyInput.value = k;
+  () => loginForm.value.autoLogin,
+  (auto) => {
+    if (auto && !loginForm.value.rememberPassword) {
+      loginForm.value.rememberPassword = true;
+    }
   },
 );
-
-// 当弹窗打开时，确保模式已加载并测试连接
+// 取消记住密码时同时取消自动登录（避免"要自动登录却不保存密码"的矛盾状态）
 watch(
-  () => props.visible,
-  (v) => {
-    if (v) {
-      if (!auth.mode) void auth.loadMode();
-      if (auth.connectionOk !== true) {
-        void auth.testConnection();
-      }
+  () => loginForm.value.rememberPassword,
+  (remember) => {
+    if (!remember && loginForm.value.autoLogin) {
+      loginForm.value.autoLogin = false;
     }
   },
 );
 
-function onClose(): void {
-  emit("update:visible", false);
+/** 清空本地校验/成功提示与 store 错误 */
+function clearMessages(): void {
+  errorMsg.value = null;
+  successMsg.value = null;
+  auth.clearError?.();
 }
 
-/** 触发模式切换：先弹确认 */
-function onModeToggleClick(target: "cloud" | "local"): void {
-  if (target === auth.mode) return;
-  pendingMode.value = target;
-  confirmVisible.value = true;
+/** 清空密码 / API Key 等敏感输入（关闭面板或登录成功时） */
+function clearSensitiveInputs(): void {
+  loginForm.value.password = "";
+  loginForm.value.rememberPassword = false;
+  loginForm.value.autoLogin = false;
+  registerForm.value = {
+    username: "",
+    password: "",
+    confirmPassword: "",
+  };
+  localApiKeyInput.value = "";
+  showApiKey.value = false;
 }
 
-/** 确认模式切换 */
-async function confirmSwitchMode(): Promise<void> {
-  if (!pendingMode.value) return;
-  const target = pendingMode.value;
-  pendingMode.value = null;
-  confirmVisible.value = false;
-  await auth.switchMode(target);
-  // 重置表单
+/** 退出登录后把全部表单复位（含用户名 / Tab） */
+function resetFormsAfterLogout(): void {
+  activeTab.value = "login";
   loginForm.value = {
     username: "",
     password: "",
@@ -118,103 +129,283 @@ async function confirmSwitchMode(): Promise<void> {
     confirmPassword: "",
   };
   localApiKeyInput.value = "";
+  showApiKey.value = false;
+}
+
+/** 关闭面板：清空密码与敏感表单 + 提示 */
+function handlePanelHidden(): void {
+  activeTab.value = "login";
+  clearSensitiveInputs();
+  clearMessages();
+  pendingMode.value = null;
+  confirmVisible.value = false;
+}
+
+/** 读取「记住密码」保存的凭据并回填登录表单（仅云端未登录时） */
+async function prefillSavedLogin(): Promise<void> {
+  if (auth.isLocalMode) {
+    if (auth.localApiKey) localApiKeyInput.value = auth.localApiKey;
+    return;
+  }
+  if (auth.isLoggedIn || activeTab.value !== "login") return;
+
+  let cred: Credentials | null =
+    (auth as unknown as { savedCredentials?: Credentials | null })
+      .savedCredentials ?? null;
+  if (!cred) {
+    const loader = (
+      auth as unknown as {
+        loadSavedCredentials?: () => Promise<Credentials | null>;
+      }
+    ).loadSavedCredentials;
+    if (typeof loader === "function") {
+      try {
+        cred = (await loader.call(auth)) ?? null;
+      } catch {
+        cred = null;
+      }
+    }
+  }
+  if (!cred || !cred.username) return;
+
+  loginForm.value.username = cred.username;
+  loginForm.value.rememberPassword = true;
+  loginForm.value.autoLogin = !!cred.autoLogin;
+  if (cred.password) {
+    loginForm.value.password = cred.password;
+  }
+}
+
+/** 同步模式切换滑块的勾选状态到真实模式（未确认前保持原状） */
+function syncModeSwitch(): void {
+  void nextTick(() => {
+    if (modeSwitchEl.value) {
+      modeSwitchEl.value.checked = auth.isLocalMode;
+    }
+  });
+}
+
+// 同步 store 中的 localApiKey 到输入框
+watch(
+  () => auth.localApiKey,
+  (k) => {
+    if (k) localApiKeyInput.value = k;
+  },
+);
+
+// 当弹窗打开时，确保模式已加载并测试连接；关闭时清空敏感输入与提示
+watch(
+  () => props.visible,
+  (v) => {
+    if (v) {
+      void prefillSavedLogin();
+      if (!auth.mode) void auth.loadMode?.();
+      if (auth.connectionOk !== true) {
+        void auth.testConnection?.();
+      }
+    } else {
+      handlePanelHidden();
+    }
+  },
+);
+
+// 首次挂载即显示时也回填记住的账号密码（父组件初始 visible=true 时 watch 不会触发）
+onMounted(() => {
+  if (props.visible) {
+    void prefillSavedLogin();
+  }
+});
+
+// 外部改变模式（模式加载 / 切换完成）时同步滑块
+watch(
+  () => auth.isLocalMode,
+  () => syncModeSwitch(),
+);
+
+function onClose(): void {
+  handlePanelHidden();
+  emit("update:visible", false);
+}
+
+/** 触发模式切换：先弹确认 */
+function onModeToggleClick(target: "cloud" | "local"): void {
+  if (target === auth.mode) {
+    syncModeSwitch();
+    return;
+  }
+  pendingMode.value = target;
+  confirmVisible.value = true;
+  // 滑块先复位到真实模式，只有确认后才真正切换
+  syncModeSwitch();
+}
+
+/** 滑块 change：不直接改模式，只触发确认；并立即复位 DOM 勾选状态 */
+function onModeSwitchChange(e: Event): void {
+  const el = e.target as HTMLInputElement;
+  const target = el.checked ? "local" : "cloud";
+  onModeToggleClick(target);
+  el.checked = auth.isLocalMode;
+}
+
+/** 确认模式切换 */
+async function confirmSwitchMode(): Promise<void> {
+  if (!pendingMode.value) return;
+  const target = pendingMode.value;
+  pendingMode.value = null;
+  confirmVisible.value = false;
+  await auth.switchMode(target);
+  // 重置表单与提示
+  resetFormsAfterLogout();
+  clearMessages();
+  syncModeSwitch();
 }
 
 /** 取消模式切换 */
 function cancelSwitchMode(): void {
   pendingMode.value = null;
   confirmVisible.value = false;
+  // 显式复位复选框，避免取消后仍显示为已切换
+  syncModeSwitch();
+  if (modeSwitchEl.value) modeSwitchEl.value.checked = auth.isLocalMode;
+}
+
+/** 切换登录 / 注册 Tab：清空错误与成功提示，避免提示跨 Tab 残留 */
+function switchTab(tab: "login" | "register"): void {
+  activeTab.value = tab;
+  clearMessages();
 }
 
 /** 提交登录 */
 async function handleLogin(): Promise<void> {
+  if (submitting.value || auth.loading) return;
   const { username, password, rememberPassword, autoLogin } = loginForm.value;
   if (!username.trim() || !password) {
     errorMsg.value = "请输入用户名和密码";
+    successMsg.value = null;
     return;
   }
   errorMsg.value = null;
-  const ok = await auth.login(
-    username.trim(),
-    password,
-    rememberPassword,
-    autoLogin,
-  );
-  if (ok) {
-    emit("logged-in");
-    emit("update:visible", false);
+  successMsg.value = null;
+  submitting.value = true;
+  try {
+    const ok = await auth.login(
+      username.trim(),
+      password,
+      rememberPassword,
+      autoLogin,
+    );
+    if (ok) {
+      handlePanelHidden();
+      emit("logged-in");
+      emit("update:visible", false);
+    }
+  } finally {
+    submitting.value = false;
   }
 }
 
 /** 提交注册 */
 async function handleRegister(): Promise<void> {
+  if (submitting.value || auth.loading) return;
   const { username, password, confirmPassword } = registerForm.value;
   if (!username.trim() || !password) {
     errorMsg.value = "请输入用户名和密码";
+    successMsg.value = null;
     return;
   }
   if (password !== confirmPassword) {
     errorMsg.value = "两次输入的密码不一致";
+    successMsg.value = null;
     return;
   }
   errorMsg.value = null;
   successMsg.value = null;
-  const ok = await auth.register(username.trim(), password);
-  if (!ok) {
-    errorMsg.value = auth.lastError ?? "注册失败";
-    return;
-  }
-  // 注册成功 → 提示 + 自动登录（记住密码 + 开启自动登录）
-  successMsg.value = "注册成功，正在自动登录...";
-  const autoLoginOk = await auth.login(username.trim(), password, true, true);
-  if (autoLoginOk) {
-    // 自动登录成功 → 关闭面板
-    successMsg.value = "注册成功，已自动登录";
-    emit("logged-in");
-    emit("update:visible", false);
-  } else {
-    // 自动登录失败兜底：切回登录 Tab 并自动填写刚注册的账号密码
-    successMsg.value = "注册成功！请登录";
-    activeTab.value = "login";
-    loginForm.value = {
-      username: username.trim(),
-      password,
-      rememberPassword: true,
-      autoLogin: true,
-    };
+  submitting.value = true;
+  try {
+    const ok = await auth.register(username.trim(), password);
+    if (!ok) {
+      errorMsg.value = auth.lastError ?? "注册失败";
+      return;
+    }
+    // 注册成功 → 提示 + 自动登录（记住密码 + 开启自动登录）
+    successMsg.value = "注册成功，正在自动登录...";
+    const autoLoginOk = await auth.login(username.trim(), password, true, true);
+    if (autoLoginOk) {
+      // 自动登录成功 → 关闭面板
+      handlePanelHidden();
+      emit("logged-in");
+      emit("update:visible", false);
+    } else {
+      // 自动登录失败兜底：清掉 store 错误（避免盖住成功提示），
+      // 切回登录 Tab 并自动填写刚注册的账号密码
+      auth.clearError?.();
+      successMsg.value = "注册成功！请登录";
+      activeTab.value = "login";
+      loginForm.value = {
+        username: username.trim(),
+        password,
+        rememberPassword: true,
+        autoLogin: true,
+      };
+    }
+  } finally {
+    submitting.value = false;
   }
 }
 
 /** 保存本地 API Key */
 async function handleSaveLocalApiKey(): Promise<void> {
-  const ok = await auth.saveLocalApiKey(localApiKeyInput.value.trim());
-  if (ok) {
-    emit("logged-in");
-    emit("update:visible", false);
+  if (submitting.value || auth.loading) return;
+  errorMsg.value = null;
+  successMsg.value = null;
+  submitting.value = true;
+  try {
+    const ok = await auth.saveLocalApiKey(localApiKeyInput.value.trim());
+    if (ok) {
+      handlePanelHidden();
+      emit("logged-in");
+      emit("update:visible", false);
+    }
+  } finally {
+    submitting.value = false;
   }
 }
 
-/** 退出登录 */
+/** 退出登录：清空敏感表单与提示，回到登录 Tab */
 async function handleLogout(): Promise<void> {
-  await auth.logout();
+  if (loggingOut.value) return;
+  loggingOut.value = true;
+  try {
+    await auth.logout();
+  } finally {
+    loggingOut.value = false;
+    resetFormsAfterLogout();
+    clearMessages();
+    syncModeSwitch();
+  }
+}
+
+/** 中文输入法组词确认时的 Enter 不得触发提交（isComposing / keyCode 229） */
+function isImeEnter(e: KeyboardEvent): boolean {
+  return e.isComposing || e.keyCode === 229;
 }
 
 function onLoginEnter(e: KeyboardEvent): void {
-  if (e.key === "Enter") {
-    void handleLogin();
-  }
+  if (e.key !== "Enter" || isImeEnter(e)) return;
+  if (submitting.value || auth.loading) return;
+  void handleLogin();
 }
 
 function onRegisterEnter(e: KeyboardEvent): void {
-  if (e.key === "Enter") {
-    void handleRegister();
-  }
+  if (e.key !== "Enter" || isImeEnter(e)) return;
+  if (submitting.value || auth.loading) return;
+  void handleRegister();
 }
 
 function onLocalKeyEnter(e: KeyboardEvent): void {
-  if (e.key === "Enter") {
-    void handleSaveLocalApiKey();
-  }
+  if (e.key !== "Enter" || isImeEnter(e)) return;
+  if (submitting.value || auth.loading) return;
+  void handleSaveLocalApiKey();
 }
 </script>
 
@@ -236,9 +427,10 @@ function onLocalKeyEnter(e: KeyboardEvent): void {
       >☁️ 云端</span>
       <label class="mode-toggle-switch">
         <input
+          ref="modeSwitchEl"
           type="checkbox"
           :checked="auth.isLocalMode"
-          @change="onModeToggleClick(auth.isCloudMode ? 'local' : 'cloud')"
+          @change="onModeSwitchChange"
         />
         <span class="mode-toggle-slider"></span>
       </label>
@@ -277,7 +469,13 @@ function onLocalKeyEnter(e: KeyboardEvent): void {
           ID: {{ auth.session?.id }}
           <span v-if="auth.session?.admin"> | Admin</span>
         </p>
-        <button class="btn btn-secondary" @click="handleLogout">退出登录</button>
+        <button
+          class="btn btn-secondary"
+          :disabled="loggingOut"
+          @click="handleLogout"
+        >
+          {{ loggingOut ? "退出中..." : "退出登录" }}
+        </button>
       </div>
 
       <!-- 未登录：登录/注册 Tab -->
@@ -286,14 +484,14 @@ function onLocalKeyEnter(e: KeyboardEvent): void {
           <div
             class="login-tab"
             :class="{ active: activeTab === 'login' }"
-            @click="activeTab = 'login'"
+            @click="switchTab('login')"
           >
             登录
           </div>
           <div
             class="login-tab"
             :class="{ active: activeTab === 'register' }"
-            @click="activeTab = 'register'"
+            @click="switchTab('register')"
           >
             注册
           </div>
@@ -325,10 +523,10 @@ function onLocalKeyEnter(e: KeyboardEvent): void {
           </label>
           <button
             class="btn btn-primary"
-            :disabled="auth.loading"
+            :disabled="auth.loading || submitting"
             @click="handleLogin"
           >
-            {{ auth.loading ? "登录中..." : "登录" }}
+            {{ auth.loading || submitting ? "登录中..." : "登录" }}
           </button>
         </div>
 
@@ -357,10 +555,10 @@ function onLocalKeyEnter(e: KeyboardEvent): void {
           />
           <button
             class="btn btn-primary"
-            :disabled="auth.loading"
+            :disabled="auth.loading || submitting"
             @click="handleRegister"
           >
-            {{ auth.loading ? "注册中..." : "注册" }}
+            {{ auth.loading || submitting ? "注册中..." : "注册" }}
           </button>
         </div>
       </div>
@@ -390,7 +588,7 @@ function onLocalKeyEnter(e: KeyboardEvent): void {
       </label>
       <button
         class="btn btn-primary"
-        :disabled="auth.loading"
+        :disabled="auth.loading || submitting"
         @click="handleSaveLocalApiKey"
       >
         保存配置
@@ -398,9 +596,9 @@ function onLocalKeyEnter(e: KeyboardEvent): void {
     </div>
 
     <!-- 错误信息 -->
-    <p v-if="auth.lastError && !errorMsg" class="auth-message error">{{ auth.lastError }}</p>
-    <p v-else-if="errorMsg" class="auth-message error">{{ errorMsg }}</p>
+    <p v-if="errorMsg" class="auth-message error">{{ errorMsg }}</p>
     <p v-else-if="successMsg" class="auth-message success">{{ successMsg }}</p>
+    <p v-else-if="auth.lastError" class="auth-message error">{{ auth.lastError }}</p>
 
     <!-- 模式切换确认弹窗 -->
     <Modal

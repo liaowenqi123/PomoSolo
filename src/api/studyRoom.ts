@@ -11,7 +11,7 @@
  * - study_room_get_ranking
  * - study_room_get_members
  * - study_room_upload_stats   （上传今日专注统计，番茄钟完成时调用）
- * - study_room_update_status  （心跳：更新在线状态 + 清理超时成员）
+ * - study_room_update_status  （心跳 ping；带 status 时上报 presence:update 专注状态）
  */
 import { invoke } from "@tauri-apps/api/core";
 
@@ -47,9 +47,16 @@ export interface StudyRoomMember {
   todayMinutes?: number;
   /** 是否在线 */
   online?: boolean;
-  /** 专注状态：idle / focusing / short_break / long_break（WS 实时推送） */
+  /** 专注状态：idle / focusing / short_break / long_break（WS 实时推送；room:members 若携带则优先展示） */
   status?: string;
 }
+
+/** 自习室专注状态（与服务器 presence:update 协议一致） */
+export type StudyRoomPresenceStatus =
+  | "idle"
+  | "focusing"
+  | "short_break"
+  | "long_break";
 
 /** 排名条目 */
 export interface StudyRoomRankingEntry {
@@ -157,6 +164,10 @@ export function studyRoomGetRanking(
 /**
  * 获取自习室在线成员列表。
  * 后端：`study_room_get_members(room_id: String) -> Result<Vec<StudyRoomMember>, String>`
+ *
+ * 返回服务器最近一次 `room:members` 推送快照（join 快照 + 每 30s 校准），
+ * 用于判断自己是否仍在房间成员列表（掉线自愈）与展示真实成员；
+ * 不会再触发 `presence:update`（旧行为每 15s 把专注状态重置为 idle）。
  */
 export function studyRoomGetMembers(
   roomId: string,
@@ -183,11 +194,17 @@ export function studyRoomUploadStats(
 }
 
 /**
- * 心跳：更新在线状态 + 清理超时成员 + 下线空房间。
- * 后端：`study_room_update_status(room_id: String) -> Result<bool, String>`
+ * 心跳 / 专注状态上报。
+ * 后端：`study_room_update_status(room_id: String, status: Option<String>) -> Result<bool, String>`
  *
- * 超时阈值 11 分钟（与旧版一致）。
+ * - 不传 `status`：发送 `ping` 心跳（保持 WS 活跃，不改服务端记录的专注状态）
+ * - 传 `status`：发送 `presence:update { room_id, status }`，由计时器状态驱动
  */
-export function studyRoomUpdateStatus(roomId: string): Promise<boolean> {
-  return invoke<boolean>("study_room_update_status", { roomId });
+export function studyRoomUpdateStatus(
+  roomId: string,
+  status?: StudyRoomPresenceStatus,
+): Promise<boolean> {
+  const args: { roomId: string; status?: StudyRoomPresenceStatus } = { roomId };
+  if (status !== undefined) args.status = status;
+  return invoke<boolean>("study_room_update_status", args);
 }
