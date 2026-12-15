@@ -73,6 +73,13 @@ WebSocket:       wss://api.pomogrow.top/ws?token=<access_token>
 
 **心跳**：客户端每 10s 发 `{ "type": "ping" }` → 服务器回 `{ "type": "pong", "server_time": ... }`；30s 无 ping 标记 offline。
 
+**连接生命周期与限制（2026-12 P0）**：
+
+- **单连接策略**：同一账号新建 WS 会踢掉旧连接（旧连接 close `4001`「logged in elsewhere」），旧连接从旧房移除；旧连接迟到的消息直接丢弃。客户端应避免并发重复建连（`ws.rs` 已做 single-flight）。
+- **帧上限**：单条 WS 负载上限 **1MB**，超限服务器发 close `1009` 并断开；认证失败 close `1008`。客户端 `ws::request` 把服务端 `type:error` 与断开注入的错误统一转为 `Err`，不再当成功响应。
+- **日志脱敏**：`server.py::log_message` 只记录请求路径、丢弃 query；`?token=` 不再写入日志（历史日志中已落盘的 token 不会自动清除，JWT access token 仅 15 分钟有效）。`p2p:online` 的 stderr 只打印数量，不打印用户名。
+- **错误语义**：被拒的 fire-and-forget 消息静默忽略；请求-响应类（`room:create`/`room:join`/`p2p:online`/`p2p:seed_list`）失败回 `{ "type": "error", "error": "...", "id": ... }`，例如满员 `room:join` 返回「房间人数已满」。
+
 ---
 
 ## 4. WS 消息总表（全部 type）
@@ -134,9 +141,9 @@ WebSocket:       wss://api.pomogrow.top/ws?token=<access_token>
 |------|------|------|
 | `room:created` | 自习室 | 创建成功 `{ room: {...} }` |
 | `room:joined` | 自习室 | 加入成功（请求-响应） |
-| `room:members` | 自习室 | 成员列表（join 时快照 + 服务器每 30s 校准） |
+| `room:members` | 自习室 | 成员列表（join 时快照 + 服务器每 30s 校准）：当前仅 `{ userId, username, online }`；`status`/`todayMinutes` 为可选字段，客户端暂用 `room:member_status` 与今日排行榜补齐，建议服务端补进快照 |
 | `room:member_joined` / `room:member_left` / `room:member_status` | 自习室 | 成员变动 |
-| `room:closed` | 自习室 | 房间被删（收到后退出房间视图） |
+| `room:closed` | 自习室 | 房间被删（`{ room_id }`，定向发给每个在线成员；收到后停止心跳/重连、清房回主视图并提示） |
 | `room:chat` | 自习室 | 聊天广播 |
 | `room:pomo_done` | 自习室 | 番茄完成广播 |
 | `music:state` | 同步听歌 | 播放状态同步（旧协议：action + position_ms + timestamp_server） |
@@ -160,6 +167,54 @@ WebSocket:       wss://api.pomogrow.top/ws?token=<access_token>
 | `pong` | 基础 | 心跳回复（含 server_time） |
 | `error` | 基础 | 错误信息 |
 
+### 4.3 权限与校验边界（2026-12 P0 已部署）
+
+> 服务端 P0 补丁已部署（仓库参考实现 `ws_server.py`；线上 `server.py` 同步 `log_message` 脱敏）。以下约束由服务端强制，客户端不能替代；审计见 `temp-debug/server-audit.md`、实现摘要见 `temp-debug/server-p0-summary.md`。
+
+#### 房间 / 成员 / presence
+
+- 所有房间、聊天、番茄钟、音乐入口先校验「连接所在房间存在且用户是成员」（`_room_ctx`）；非成员静默忽略。
+- `presence:update` **显式携带 `room_id: null/""` 才离开当前房**；不带 `room_id` 键保持原房；换到其他房间仅允许用户**已加入**的房间，否则忽略换房、保留原房、只更新状态。离开者是 DJ 时清 DJ 并广播 `music:dj_changed { dj_user_id: null, dj_username: "" }`。
+- `room:leave` 只信连接实际房间（忽略 `msg.room_id`）；`room:pomo_done` 只信连接实际房间；`room:chat` 成员校验、消息截断到 2000 字符。
+- `room:create` 写内存 `owner_id`、`max_members` 夹 1..50；`room:join` 校验容量（已在房重入放行），并从 DB 取 `owner_id`；房主/成员离开、换房、断线均清理旧房成员与 DJ。
+- 每 30s housekeeping 清理过期种子/grant、失联成员、空房（内存 + DB）、非成员 holder/听众/排队、失效 DJ（广播 `dj_changed(null)`）。
+
+#### DJ 与音乐控制
+
+- **DJ 专属**：`music:play` / `music:pause` / `music:seek` / `music:next`、`music:sync_state`、`music:sync_config` 仅当前 DJ 可发。
+- **`music:request_dj`**：仅成员可发；无 DJ 或 DJ 已失效时任意成员可申请；已有 DJ 时**只有当前 DJ 或房主可接管**，普通成员申请静默忽略（UI 暂无提示）。
+- **听众仍可用**：`music:volume`（成员，0..1 夹取）、`music:request_state`（成员）、`music:request_song`（成员）、`music:add_song`（成员，广播 payload 收敛为 `song_name`/`song_url`）。
+- **`music:sync_state` 白名单**：仅保留 `song_id, playing, position_ms, volume, transfer_mode, dj_server_time, next_song_id`；强制 `type`、`timestamp_server`；不存/不广播客户端 `id` 与未知字段；`transfer_mode` 仅 `immediate`/`wait_all`（非法保留房间当前值）；`next_song_id` 非法时丢弃该字段；空 `song_id` 允许（DJ 无当前歌）。
+- **`song_id` / `next_song_id` 安全校验**：拒绝空/非字符串、`.`/`..`、大小写不敏感的 `tags.json`、末尾 `.`/空格、`/ \ < > : " | ? *`、控制字符，长度 >255；中文/空格/括号/`-` 等合法名通过。
+- 旧协议 `music:state` 与所有广播构造均不携带 `id`；快照补发与 `music:dj_changed` 仅发给相关用户。
+
+#### 传歌数据面（holder / 限额）
+
+- `music:request_song`：成员 + 安全 `song_id`；`from_chunk` 夹 0..4096；选择 holder 时只从当前成员中选；发 `music:song_requested` 时记录实际 `req["holder"]` 并建立 holder↔requester grant。
+- `music:offer_song` / `music:transfer_done` / `music:transfer_failed`：只接受本轮 holder；非 holder（成员/非成员/跨房）静默忽略；不再把任意发送者加入 `song_holders`。
+- 每轮分片约束：`total_chunks ∈ 1..4096`、`chunk_index ∈ [0,total)`、`data_base64` 合法且解码后 ≤256KB、累计 `bytes` ≤200MB；非法/超限分片丢弃，由 30s 超时清理；`chunk_size` 以实际解码长度为准。
+
+#### P2P 授权与种子
+
+- `peer:offer/answer/ice/bye`：目标在线且**双方同房或存在未过期 grant（300s）**才转发；grant 在传歌、种子 fetch、反向打洞、测速等流程写入；只转发白名单字段（offer/answer：`sdp,tag`；ice：`candidate,tag`；bye：`tag`），过滤 `id`/额外字段；`from_user_id` 用认证身份覆盖；`tag` ≤128；JSON ≤128KB；未授权/超限静默丢弃。
+- `p2p:online`：仍返回在线用户（测试工具依赖），stderr 只打印数量；仍暴露全部在线用户 ID/用户名，且无 rate limit（残留）。
+- `p2p:test_request` / `reverse_test_request` / `bidir_test_request`：目标在线 + `tag` 校验 + 写 grant；**仍允许任意在线用户发起**，目标端自动接收（产品风险，客户端后续收敛）；`p2p:test_result` 未做 grant 校验。
+- `p2p:seed_register`：严格 semver（`X.Y.Z` + 可选 `-pre`/`+build` 后缀，≤64），`file` 必须等于 `PomoSolo_<version>_x64-setup.exe`，`size ∈ [0, 200MB]`（允许 0，现客户端 `startSeedSharing` 传 0）。
+- `p2p:seed_list`：`version` 非字符串/超 64 按空处理；清理过期；最多返回 20 条。
+- `p2p:seed_fetch`：目标必须是该版本在线且未过期的种子；写 grant 后转发。
+- `p2p:reverse_transfer_request`：同一请求**必须只带 `song_id` 或 `version` 之一**；`song_id` 需安全、目标为同房 DJ 或该歌当前 holder；`version` 需目标为匹配版本在线种子；`parallel` 夹 1..4；写 grant。
+
+#### 兼容性与旧客户端升级要求
+
+- `presence:update` 带空 `room_id` 现在会离开房间；Android/其他旧客户端若在房内发空 `room_id` 会被视为离开，需对齐。
+- 已有 DJ 时普通听众的「申请当 DJ」会被静默忽略；若产品要保留任意成员抢麦，需另行设计（如房主审批）。
+- `seed_register` 要求 `file == PomoSolo_<version>_x64-setup.exe` 且版本为 semver；使用其他文件名的端会被拒。
+- `transfer_done/failed` 只接受本轮 holder；旧客户端若由非 holder 发结束消息会失效（现客户端由 DJ/holder 发送）。
+- `music:add_song` 广播 payload 只保留 `song_name/song_url`；`room:create` 的 `max_members` 夹 1..50；超长（>255）歌名被拒；`music:next/play` 的 `song_id` 必须安全。
+- **已发布 4.8.0 客户端仍需升级**：其 `tags.json` 覆盖风险与种子分片无上限是客户端侧问题；服务端 P0 能拒绝中转路径的非法 `song_id`/超限分片并收紧种子注册/拉取，但 P2P 直传绕过服务器。需发布包含 `is_safe_song_file_name`、`is_valid_version`、种子 256KB/200MB/4096/顺序限制、验签绑定版本的客户端（4.8.1）并推动 4.8.0 用户升级。详见 `docs/SECURITY.md` §7.9。
+
+> 残留（本批未关闭）：同房成员仍可互发 peer 信令；`p2p:test_*` 可被任意在线用户触发目标端自动接收；`p2p:online` 隐私面未收敛且无 rate limit；`p2p:test_result` 未校验 grant；聊天等无 rate limit；私密房仍只校验密码（UUID 可凭 ID 加入）；踢旧连接的真实客户端重连/rejoin 未做生产 E2E。
+
 ---
 
 ## 5. P2P 传歌（同步听歌缺歌拉取）
@@ -174,10 +229,11 @@ WebSocket:       wss://api.pomogrow.top/ws?token=<access_token>
               │    → 打洞失败/超时 8s → 自动回退服务器中转
               │
               └─ 服务器中转（兜底）：持有者 music:offer_song 逐片 base64 → 服务器转发
-                   music:song_chunk 给请求者（128KB/片，base64 约 170KB，单消息上限 ≥512KB）
+                   music:song_chunk 给请求者（128KB/片，base64 约 170KB；WS 单帧上限 1MB）
 ```
 
 - 收齐后客户端合并写入 `app_data_dir/music`，刷新歌单并播放。
+- **服务端 holder / 限额（2026-12 P0）**：`music:song_requested` 记录本轮 holder（从房间当前成员中选，优先 DJ）；`offer_song`/`transfer_done`/`transfer_failed` 只接受该 holder，其余发送者静默忽略；单块解码 ≤256KB、`total_chunks ∈ 1..4096`、index 合法且 base64 合法、每轮累计 ≤200MB；`chunk_size` 以实际解码长度为准。被拒分片由 30s 超时清理；旧客户端由非 holder 发结束消息会失效。
 - ⚠️ **发 `music:request_song` 的前置条件（客户端时序，2026-10 定，各端通用）**：
   必须先拿到 `music:dj_changed` 里的 `dj_user_id`，才能带 `p2p:true`。服务器 `room:join`
   的补发顺序是 `music:state`（DJ 正在播的歌）→ `music:sync_state`（全量快照）→
@@ -193,6 +249,7 @@ WebSocket:       wss://api.pomogrow.top/ws?token=<access_token>
   - `wait_all`（全员就绪统一播）：缺歌者存在 → 广播 `music:song_waiting` → DJ 暂停 → 全员就绪广播 `music:songs_ready` → DJ 从头播
 - **同步精度**：客户端收到状态后 `local_position = position_ms + (now - timestamp_server)`，偏差 >200ms 静默 seek；每 30s 校准一次。
 - 断点续传：`music:request_song` 带 `from_chunk`（已存分片数）。
+- `music:request_song` 需为房间成员且 `song_id` 通过安全校验；`from_chunk` 夹 0..4096。
 
 ---
 
@@ -200,6 +257,7 @@ WebSocket:       wss://api.pomogrow.top/ws?token=<access_token>
 
 - 客户端复用现有 WS 通道发送 `peer:*` 消息（Tauri 命令 `p2p_signal`）。
 - 服务器校验 type/to_user_id 白名单 → 附加 `from_user_id` → 定向转发；对端离线/解析失败**静默丢弃**。
+- **授权（2026-12 P0）**：目标在线且**双方同房（均为成员）或存在未过期 grant（300s）**才转发；grant 由传歌、种子 fetch、反向打洞、测速等流程写入。只转发白名单字段（offer/answer：`sdp,tag`；ice：`candidate,tag`；bye：`tag`），过滤 `id`/任意额外字段；`from_user_id` 用认证身份覆盖；`tag` ≤128；整条 JSON ≤128KB；未授权/超限**静默丢弃**。
 - 仅做 KB 级信令转发 + 在线目录，**媒体数据始终走两端 WebRTC 直连**，不经服务器。
 - 路由键：`peerId:tag`（同 peer 多连接时用 tag 区分；缺省空 = 单连接，向后兼容）。
 - 数据通道：`RTCDataChannel("p2p", { ordered: true })`，可靠有序。
@@ -244,6 +302,7 @@ WebSocket:       wss://api.pomogrow.top/ws?token=<access_token>
 
 - 测试数据 2MB（64KB/片），建连复用 `peer:*` 信令 + `p2p_signal`，无新协议。
 - 双向测速在同一连接上完成：offerer 推一程（self）→ `duplex_switch` → answerer 推一程（peer）→ `duplex_done`。
+- **授权变化**：测速请求会校验目标在线与 `tag` 长度并记录 grant，但仍**允许任意在线用户向任意在线用户发起**、目标端自动接收并回传结果；`p2p:test_result` 不校验 grant；`p2p:online` 仍返回全部在线用户（stderr 只打印数量）。这些是已知残留，客户端侧拟只接受预期 `peerId`/房内已知成员。
 
 ---
 
@@ -252,6 +311,7 @@ WebSocket:       wss://api.pomogrow.top/ws?token=<access_token>
 **种子端**（设置面板"分享安装包"开关，需登录）：
 - `p2p:seed_register`（version + file + size）→ 每 30s `p2p:seed_heartbeat` 保活 → 关闭/登出 `p2p:seed_unregister`
 - 服务器只维护内存种子表（60s 无心跳自动清理），**不存文件、不中转数据**
+- **注册校验（2026-12 P0）**：`version` 必须严格 semver（≤64）；`file` 必须严格等于 `PomoSolo_<version>_x64-setup.exe`；`size ∈ [0, 200MB]`（允许 0，现客户端 `startSeedSharing` 传 0）；非法注册被拒。`p2p:seed_list` 最多返回 20 条并清理过期；`p2p:seed_fetch` 要求目标为对应版本在线种子并写 grant。
 
 **下载端**（更新按钮，种子优先）：
 1. `check_update` 拿 `UpdateInfo`（含 `signature`）
@@ -263,6 +323,7 @@ WebSocket:       wss://api.pomogrow.top/ws?token=<access_token>
 **种子端持有安装包位置**：`resources/installers/PomoSolo_<version>_x64-setup.exe`（更新成功后 Rust 自动留存，只保留最新版）。
 
 > 注：`p2p:seed_fetch` 是客户端向服务器请求"通知某种子端发起传输"的消息（服务器转发 `p2p:seed_request` 给种子端）。
+> 注：种子数据面走 P2P 直连，不经服务器；**已发布 4.8.0 客户端仍缺少 256KB/200MB/4096 片/顺序与 Beta 门禁**，服务端 P0 只收紧注册/列表/拉取授权。需升级到含这些限制的 4.8.1 才能关闭客户端根因。
 
 ---
 
@@ -274,9 +335,13 @@ WebSocket:       wss://api.pomogrow.top/ws?token=<access_token>
 | 服务器静态托管 `GET /updates/latest.json` | 服务器更新源 | 返回 `{ version, notes, pub_date, platforms: { "windows-x86_64": { url, signature } } }` |
 | 服务器 `GET /updates/<PomoSolo_x.x.x_x64-setup.exe>` | 安装包下载 | CI 自动更新，作为国内 CDN 加速 |
 | 服务器 `GET /updates/notice.json` | 公告 | 更新失败时展示官方指引 `{ active, level, text, url, min_version, max_version }` |
-| 本地覆盖安装 `installLocalInstaller(path)` | 本地 | 文件名版本匹配时先校验 Ed25519 签名，失败拒绝安装 |
+| 本地覆盖安装 `installLocalInstaller(path)` | 本地 | 任意版本可覆盖安装，但必须先取得签名并验签；文件名/签名不匹配或拿不到签名即拒绝 |
 
 - 下载支持暂停/继续/取消 + 断点续传（`Range: bytes=<offset>-`，416 视为完整直接验签）。
+- **HTTP 下载上限（2026-12）**：累计字节上限 200MB（与种子一致）；`Content-Length` 声明超限或流式累计超限都会中止下载并报错，不触发自动重试。
+- **Beta 门禁**：HTTP 下载与 `update_seed_download_begin/finish` 均接收 `allowBeta` 并校验目标版本；未开启 Beta 时拒绝预发布版本，P2P 路径不能绕过。`finish_download` / `finish_seed_install` / `download_and_install` 均要求目标版本 `is_newer(current)`，防降级/重放。
+- **验签绑定**：除 Ed25519 主签名外，校验 minisign `trusted comment` 的 `file:PomoSolo_<version>_x64-setup.exe` 与 global signature；换文件名/版本号/篡改 trusted comment 一律拒绝。
+- **本地安装包取签来源（按顺序）**：本机 `installers/latest.json`（版本匹配）→ 同目录 `<exe>.sig` → GitHub `releases/download/v<version>/latest.json`（校验 `version` 与 `url` basename；GitHub 取签走 Windows 系统代理）。浏览器重复下载生成的 `PomoSolo_<ver>_x64-setup (1).exe` 可正确提取版本，验签仍以 trusted comment 的 `file` 为准；旧 tag 无 `latest.json` 且无同目录 `.sig` 时拒绝安装。
 - ⚠️ 服务器 `/updates/` 静态托管（Python SimpleHTTPRequestHandler）**暂不支持 Range**（200 全量返回），
   断点续传/暂停继续当前退化为整包重下；客户端已对瞬态失败做有限次自动重试（v4.7.12）。
   服务器支持 Range 的进展见 `API-implementation.md` 留言区。

@@ -297,6 +297,20 @@ ws://服务器地址:3001/ws?token=<access_token> # 备用：独立端口直连
 错误响应统一为 `{ "type": "error", "error": "...", "id": ... }`（客户端通过 `type == "error"` 判断）。
 其余消息（room:leave / presence:update / room:chat / room:pomo_done / music:* / ping）均为广播，服务端不返回响应。
 
+### 连接限制与安全边界（2026-12 P0，已部署）
+
+> 完整字段/权限矩阵见 `EXTERNAL-INTERFACES.md` §3、§4.3；审计依据见 `temp-debug/server-audit.md`，实现摘要见 `temp-debug/server-p0-summary.md`。
+
+- **连接**：同账号单连接——新连接踢旧连接（旧连接 close `4001`，旧连接迟到消息丢弃，踢人等待移出全局锁）；认证失败 close `1008`；WS 单帧负载上限 **1MB**，超限 close `1009` 并断开。
+- **日志**：`server.py::log_message` 只打印路径、丢弃 query（`?token=` 不再入日志）；`p2p:online` 的 stderr 只打印数量、不打印用户名。历史日志中的 token 不会自动清除（access token 15 分钟有效）。
+- **成员/房间**：所有房间、聊天、番茄钟、音乐入口校验成员资格；`presence:update` 只有**显式 `room_id: null/""`** 才离开当前房，且不能隐式加入/切换到未加入房间；`room:leave`/`room:pomo_done` 只信连接实际房间；`room:create` 的 `max_members` 夹 1..50；`room:join` 执行容量限制（已在房重入放行）。
+- **DJ**：`music:play/pause/seek/next`、`music:sync_state`、`music:sync_config` 仅当前 DJ；`music:request_dj` 在已有 DJ 时只有当前 DJ/房主可接管；听众仍可 `music:volume/request_state/request_song/add_song`。
+- **传歌**：`music:request_song` 记录本轮实际 holder；`offer_song`/`transfer_done`/`transfer_failed` 仅该 holder 可发；分片 `total_chunks ∈ 1..4096`、单块解码 ≤256KB、每轮累计 ≤200MB、`chunk_index` 合法且 base64 合法；`chunk_size` 用实际解码长度。
+- **`song_id` / 快照**：`song_id`/`next_song_id` 走安全校验（拒绝空、`.`/`..`、大小写不敏感 `tags.json`、末尾点/空格、路径分隔符、控制字符，≤255）；`sync_state` 仅白名单字段且强制 `type`、`timestamp_server`；广播不带客户端 `id`/未知字段；`next_song_id` 非法则丢弃该字段；旧协议 `music:state` 也不带 `id`。
+- **P2P/种子**：`peer:*` 需同房或未过期 grant（300s），白名单字段 + 过滤 `id` + `from_user_id` 取认证身份 + JSON ≤128KB；`seed_register` 严格 semver/`PomoSolo_<version>_x64-setup.exe`/size 0..200MB；`seed_list` 限 20 条并清理过期；`seed_fetch` 校验目标种子并写 grant；`reverse_transfer_request` 只带 `song_id`/`version` 之一、`parallel` 1..4；`p2p:online` 仍返回全部在线用户（无 rate limit）。
+- **仍需跟进**：同房 peer 信令互发、`p2p:test_*` 任意在线用户可触发目标端自动接收、`p2p:test_result` 无 grant 校验、聊天/在线列表无 rate limit、私密房仅密码校验、踢旧连接真实重连未做生产 E2E。
+- **旧客户端**：`presence` 空 room 语义、已有 DJ 时 `request_dj` 静默忽略、种子严格文件名、非 holder 结束传输等行为变化见 `EXTERNAL-INTERFACES.md` §4.3；**已发布 4.8.0 客户端仍需升级**（`tags.json` 覆盖与种子无上限为客户端根因，服务端 P0 只挡中转/注册；P2P 直传绕过服务器）。
+
 ### 自习室消息
 
 #### 客户端 → 服务端
@@ -306,7 +320,7 @@ ws://服务器地址:3001/ws?token=<access_token> # 备用：独立端口直连
 | `room:create` | 创建房间（请求-响应） | `name`, `max_members`, `password`, `description` |
 | `room:join` | 加入房间（请求-响应） | `room_id`, `password` |
 | `room:leave` | 离开房间 | `room_id` |
-| `presence:update` | 更新状态 | `status`: idle/focusing/short_break/long_break, `room_id` |
+| `presence:update` | 更新状态 | `status`: idle/focusing/short_break/long_break, `room_id`（显式 `null/""` = 离开当前房；不带该键 = 保持原房） |
 | `room:chat` | 发送消息 | `message` |
 | `room:pomo_done` | 番茄完成 | `room_id`, `mode`: focus/short_break/long_break |
 | `ping` | 心跳 | `room_id` |
@@ -317,11 +331,11 @@ ws://服务器地址:3001/ws?token=<access_token> # 备用：独立端口直连
 |------|------|
 | `room:created` | 房间创建成功，含 `room: { id, name, description, is_public }` |
 | `room:joined` | 加入成功（请求-响应） |
-| `room:members` | 成员列表：`{ members: [{ userId, username, online }] }` |
+| `room:members` | 成员列表：`{ members: [{ userId, username, online, status?, todayMinutes? }] }`（当前服务端仅下发前三项；`status`/`todayMinutes` 为建议补充字段） |
 | `room:member_joined` | 有成员加入：`{ user: { id, username } }` |
 | `room:member_left` | 有成员离开：`{ user_id }` |
 | `room:member_status` | 成员状态更新：`{ user_id, status }` |
-| `room:closed` | 房间被房主删除：`{ room_id }`，收到后客户端应退出房间视图 |
+| `room:closed` | 房间被房主删除：`{ room_id }`，定向发给每个在线成员；收到后停止心跳/重连、清房回主视图并提示 |
 | `room:chat` | 聊天消息：`{ user_id, username, message, time }` |
 | `room:pomo_done` | 番茄完成广播：`{ user_id, username, mode }` |
 | `pong` | 心跳回复（含 server_time） |
@@ -346,12 +360,12 @@ ws://服务器地址:3001/ws?token=<access_token> # 备用：独立端口直连
 | `music:volume` | 音量 | `volume`: 0-1 |
 | `music:add_song` | 加歌 | `song_name`, `song_url` |
 | `music:request_dj` | 申请当 DJ | - |
-| `music:sync_state` | **DJ 全量状态快照（新，DJ 播放操作统一改发此消息）** | `song_id`, `playing`(bool), `position_ms`, `volume`, `transfer_mode` |
+| `music:sync_state` | **DJ 全量状态快照（新，DJ 播放操作统一改发此消息）** | `song_id`, `playing`(bool), `position_ms`, `volume`, `transfer_mode`, `next_song_id`（可选）；服务端白名单过滤并强制 `type`/`timestamp_server` |
 | `music:sync_config` | **DJ 切换传歌方案（新）** | `transfer_mode`: `immediate` / `wait_all` |
 | `music:request_song` | **听众请求拉取缺失歌曲（新，P2P）** | `song_id` |
-| `music:offer_song` | **持有者回传歌曲分片（新，P2P）** | `song_id`, `chunk_index`, `total_chunks`, `chunk_size`, `data_base64` |
-| `music:transfer_done` | **持有者通知传输完成（新，P2P）** | `song_id` |
-| `music:transfer_failed` | **持有者通知传输失败（新，P2P）** | `song_id` |
+| `music:offer_song` | **持有者回传歌曲分片（新，P2P）** | `song_id`, `chunk_index`, `total_chunks`, `chunk_size`, `data_base64`；仅本轮 holder、单块 ≤256KB、累计 ≤200MB |
+| `music:transfer_done` | **持有者通知传输完成（新，P2P）** | `song_id`；仅本轮 holder |
+| `music:transfer_failed` | **持有者通知传输失败（新，P2P）** | `song_id`；仅本轮 holder |
 | `music:request_state` | **听众请求补发当前同步状态快照（新）** | - |
 
 #### 服务端 → 全体客户端
@@ -410,15 +424,15 @@ DJ 的所有播放操作（播放/暂停/切歌/上一首/进度/自然切歌）
 | `immediate`（边下边播，默认） | 听众下载完成立即播放并 seek 到 DJ 当前进度 | 开头可能缺几秒 |
 | `wait_all`（全员就绪统一播） | 服务器检测到有听众缺歌 → 广播 `music:song_waiting` → DJ 暂停播放并提示"等待其他用户下载歌曲" → 全员下载完成 → 广播 `music:songs_ready` → DJ 从头播放，听众同步开始 | 有最大等待时间，超时由服务器决定放弃或继续 |
 
-**服务器需求（P2P 中转分片）**：
-1. **消息大小限制**：分片 128KB（base64 后约 170KB），请确认 WS 服务器单条消息上限 ≥ 512KB（建议调大）
-2. 收到 `music:request_song`：从房间内选择持有者（**优先 DJ**，其次最近活跃成员）→ 向持有者发送 `music:song_requested { song_id, requester_user_id }`
-3. 持有者回传 `music:offer_song` 分片 → 服务器转发 `music:song_chunk` 给请求者（可同时转发给房间内所有缺歌者，减少重复传输，由服务器实现取舍）
-4. 持有者发 `music:transfer_done` → 服务器广播 `music:transfer_done` 给请求者；`music:transfer_failed` 同理
+**服务器实现（P2P 中转分片）**：
+1. **消息大小限制**：分片 128KB（base64 后约 170KB）；WS 单帧上限已设为 **1MB**（超限 close 1009）。`music:offer_song` 另有单块解码 ≤256KB、`total_chunks ≤4096`、每轮累计 ≤200MB 校验。
+2. 收到 `music:request_song`（成员 + 安全 `song_id`）：从房间当前成员中选择持有者（**优先 DJ**）→ 向持有者发送 `music:song_requested { song_id, requester_user_id }`，并记录本轮实际 holder 与 holder↔requester grant。
+3. 持有者回传 `music:offer_song` 分片（仅本轮 holder 有效）→ 服务器转发 `music:song_chunk` 给请求者（按轮扇出，支持多听众去重，见 `docs/STUDY_ROOM_ARCHITECTURE.md` §8）
+4. 持有者发 `music:transfer_done` → 服务器广播 `music:transfer_done` 给请求者；`music:transfer_failed` 同理；非 holder 的结束消息静默忽略
 5. **wait_all 模式**：服务器跟踪每个成员的歌单（`music:add_song` 时记录的 song_url 集合 + P2P 传输完成状态）：
    - DJ 广播 `music:sync_state` 且 `transfer_mode=wait_all` 时，若存在缺歌成员 → 触发传输 + 广播 `music:song_waiting`
    - 全部缺歌成员下载完成（或超过最大等待时间，建议 60s）→ 广播 `music:songs_ready`
-6. **歌曲指纹（可选增强）**：`music:add_song` 时建议同时记录 `song_meta { song_name, size, sha256 }`，P2P 命中校验用
+6. **歌曲指纹（可选增强）**：`music:add_song` 时建议同时记录 `song_meta { song_name, size, sha256 }`，P2P 命中校验用；当前 `add_song` 广播 payload 只保留 `song_name/song_url`
 
 ---
 
