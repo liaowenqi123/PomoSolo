@@ -4,7 +4,7 @@
 > 版本、目录、模块清单都以代码为准；手写文档只写“范围”和“入口”。
 > CI 会运行 `npm run docs:check`，本文件与代码不一致时会失败。
 
-当前 `package.json` 版本：`4.8.0`。
+当前 `package.json` 版本：`4.8.1`。
 
 ## 1. 仓库范围
 
@@ -44,12 +44,12 @@ flowchart LR
 
 | 文件 | 字段 | 版本 |
 |---|---|---|
-| `package.json` | version | `4.8.0` |
-| `package-lock.json` | version | `4.8.0` |
-| `package-lock.json` | packages[""].version | `4.8.0` |
-| `src-tauri/Cargo.toml` | [package] version | `4.8.0` |
-| `src-tauri/Cargo.lock` | pomo-solo version | `4.8.0` |
-| `src-tauri/tauri.conf.json` | version | `4.8.0` |
+| `package.json` | version | `4.8.1` |
+| `package-lock.json` | version | `4.8.1` |
+| `package-lock.json` | packages[""].version | `4.8.1` |
+| `src-tauri/Cargo.toml` | [package] version | `4.8.1` |
+| `src-tauri/Cargo.lock` | pomo-solo version | `4.8.1` |
+| `src-tauri/tauri.conf.json` | version | `4.8.1` |
 | `src/pwa/config.ts` | PWA_VERSION（独立于桌面端） | `0.5.0` |
 
 > 桌面端版本是同一套值；PWA 的 `PWA_VERSION` 独立，只在发布 PWA 时更新。
